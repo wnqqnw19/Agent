@@ -3111,6 +3111,9 @@ def generate_initial_code(problem_desc: str, skeleton_code: str, temp: float = 0
             else:
                 validated_code = validation_result
             print("[GENERATE_INITIAL_SOLUTION] Processing and validating response")
+            print(f"=============================================================")
+            print(f"[GENERATE_INITIAL_SOLUTION] Raw generated code: {generated_code}")
+            print(f"=============================================================")
             final_solution = strip_code_markers(validated_code)
             print("[GENERATE_INITIAL_SOLUTION] Solution generated successfully")
             print("[GENERATE_INITIAL_SOLUTION] Final solution:", final_solution)
@@ -3141,11 +3144,17 @@ def process_create_task(input_dict: Dict[str, Any]):
 
     problem_desc = input_dict.get("problem_statement", "")
 
+    print(f">>> Problem Statement: {problem_desc}")
+
     tool_mgr = ToolRegistry()
     skeleton_code = get_skeleton_files()
+    print("[PROCESS_CREATE_TASK] Extracted skeleton code from repository")
+    print(f"collected skeleton code: {skeleton_code}")
+    print(f"="*100)
     
     solution_code = generate_initial_code(problem_desc, skeleton_code, temp=0.3)
     
+    print(f"solution code: {solution_code}")
     os.system("git reset --hard")
     extract_and_write_files(solution_code)
     return tool_mgr.get_final_git_patch()
@@ -3646,6 +3655,7 @@ def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
     configure_environment()
     try:
         problem_type = classify_task_type(input_dict.get("problem_statement"))
+        print(f"[AGENT_MAIN] Classified problem type: {problem_type}")
         if problem_type == PROBLEM_TYPE_FIX:
             result = process_fix_task(input_dict)
         else:
