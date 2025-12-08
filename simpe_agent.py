@@ -12,6 +12,7 @@ import re
 import inspect
 import logging
 from uuid import uuid4
+
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
@@ -69,6 +70,17 @@ next_tool_args: {"command": "ls -la abcd.{file extension}"}
 - The JSON in next_tool_args must be valid and properly formatted
 - All three fields are REQUIRED - missing any field will cause an error
 """)
+
+PROBLEM_TYPE_CHECK_PROMPT = textwrap.dedent(
+'''
+You are the problem type checker that will categories problem type into:
+
+1. CREATE: main goal is to implement new functionality that does not exist yet.
+2. FIX: main goal is to correct an existing bug, failing test, wrong behavior, or error.
+
+Only respond with the "FIX" or "CREATE".
+'''
+)
 
 STOP_INSTRUCTION = textwrap.dedent("""
 # 🎨 
@@ -677,16 +689,6 @@ def get_directory_tree(start_path: str = '.', max_depth: int = 2) -> str:
 
     return "\n".join(result)
 
-PROBLEM_TYPE_CHECK_PROMPT = textwrap.dedent(
-'''
-You are the problem type checker that will categories problem type into:
-
-1. CREATE: main goal is to implement new functionality that does not exist yet.
-2. FIX: main goal is to correct an existing bug, failing test, wrong behavior, or error.
-
-Only respond with the "FIX" or "CREATE".
-'''
-)
 
 def check_problem_type(problem_statement: str) -> str:
     retry = 0
