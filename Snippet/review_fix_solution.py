@@ -1,7 +1,8 @@
 import textwrap
 import time
-import random
-from agent_v1 import AGENT_MODELS, QWEN_MODEL_NAME, EnhancedNetwork, clean_code_response
+import subprocess
+import os
+from agent_v1 import GLM_MODEL_NAME, QWEN_MODEL_NAME, EnhancedNetwork, clean_code_response, logger, extract_and_write_files, is_all_tests_passed, llm_select_run_command_for_file
 
 def review_and_fix_solution(
     initial_solution: str,
@@ -29,7 +30,7 @@ def review_and_fix_solution(
                 Extract the file names from the initial solution. Return only the file names in a list only.
                 This is the initial solution:
                 ```
-                {initial_solution[:2000]}
+                {initial_solution}
                 ```
                 Return only the file names in a list.
                 Example:
