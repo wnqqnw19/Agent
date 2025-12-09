@@ -2940,72 +2940,6 @@ def check_problem_type(problem_statement):  # type: ignore
         return PROBLEM_TYPE_CREATE, enhancement
     return PROBLEM_TYPE_FIX, enhancement
 
-def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
-    global DEFAULT_PROXY_URL, DEFAULT_TIMEOUT, run_id, agent_start_time
-    agent_start_time = time.time()
-    run_id = os.getenv("EVALUATION_RUN_ID", "")
-    repo_dir = os.path.abspath(repo_dir)
-    sys.path.insert(0, repo_dir)
-    if os.path.exists(repo_dir):
-        os.chdir(repo_dir)
-    set_env_for_agent()
-
-    timeout = int(os.getenv("AGENT_TIMEOUT", str(DEFAULT_TIMEOUT))) - 100
-    result = None
-    exception_occurred = None
-    task_completed = threading.Event()
-    
-    def run_task():
-        nonlocal result, exception_occurred
-        try:
-            global _current_tool_manager
-            
-            _current_tool_manager = EnhancedToolManager()
-            problem_type, enhancement = check_problem_type(
-                input_dict.get("problem_statement")
-            )
-            if problem_type == PROBLEM_TYPE_FIX:
-                result = process_fix_task(input_dict, enhancement)
-            else:
-                result = process_create_task(input_dict, enhancement)
-        except Exception as e:
-            exception_occurred = e
-            logger.error(f"Error in agent_main: {e}")
-            try:
-                time.sleep(1)
-                result = process_fix_task(input_dict, enhancement)
-            except Exception as e2:
-                exception_occurred = e2
-        finally:
-            task_completed.set()
-    
-    task_thread = threading.Thread(target=run_task, daemon=True)
-    task_thread.start()
-    task_thread.join(timeout=timeout)
-    
-    timed_out = task_thread.is_alive()
-    if timed_out:
-        logger.warning(f"Task execution timed out after {timeout} seconds, killing thread")
-    
-    global _current_tool_manager
-    if _current_tool_manager is not None:
-        try:
-            final_patch = _current_tool_manager.get_final_git_patch()
-            if final_patch:
-                result = final_patch
-        except Exception as e:
-            logger.warning(f"Failed to get final patch from tool manager: {e}")
-        finally:
-            _current_tool_manager = None
-    
-    try:
-        subprocess.Popen(["git", "reset", "--hard"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
-    
-    print(f"Final patch: {result}")
-    return result if result else ""
-
 def process_create_task(input_dict: Dict[str, Any], enhancement: str):
     global run_id, _current_tool_manager 
 
@@ -3598,3 +3532,69 @@ def enhance_problem_statement(problem_statement: str) -> str:
             selected_model = other_models[random.randint(0, len(other_models) - 1)]
             time.sleep(2)
     return ""
+
+def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
+    global DEFAULT_PROXY_URL, DEFAULT_TIMEOUT, run_id, agent_start_time
+    agent_start_time = time.time()
+    run_id = os.getenv("EVALUATION_RUN_ID", "")
+    repo_dir = os.path.abspath(repo_dir)
+    sys.path.insert(0, repo_dir)
+    if os.path.exists(repo_dir):
+        os.chdir(repo_dir)
+    set_env_for_agent()
+
+    timeout = int(os.getenv("AGENT_TIMEOUT", str(DEFAULT_TIMEOUT))) - 100
+    result = None
+    exception_occurred = None
+    task_completed = threading.Event()
+    
+    def run_task():
+        nonlocal result, exception_occurred
+        try:
+            global _current_tool_manager
+            
+            _current_tool_manager = EnhancedToolManager()
+            problem_type, enhancement = check_problem_type(
+                input_dict.get("problem_statement")
+            )
+            if problem_type == PROBLEM_TYPE_FIX:
+                result = process_fix_task(input_dict, enhancement)
+            else:
+                result = process_create_task(input_dict, enhancement)
+        except Exception as e:
+            exception_occurred = e
+            logger.error(f"Error in agent_main: {e}")
+            try:
+                time.sleep(1)
+                result = process_fix_task(input_dict, enhancement)
+            except Exception as e2:
+                exception_occurred = e2
+        finally:
+            task_completed.set()
+    
+    task_thread = threading.Thread(target=run_task, daemon=True)
+    task_thread.start()
+    task_thread.join(timeout=timeout)
+    
+    timed_out = task_thread.is_alive()
+    if timed_out:
+        logger.warning(f"Task execution timed out after {timeout} seconds, killing thread")
+    
+    global _current_tool_manager
+    if _current_tool_manager is not None:
+        try:
+            final_patch = _current_tool_manager.get_final_git_patch()
+            if final_patch:
+                result = final_patch
+        except Exception as e:
+            logger.warning(f"Failed to get final patch from tool manager: {e}")
+        finally:
+            _current_tool_manager = None
+    
+    try:
+        subprocess.Popen(["git", "reset", "--hard"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+    
+    print(f"Final patch: {result}")
+    return result if result else ""
