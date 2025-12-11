@@ -1,29 +1,29 @@
 from __future__ import annotations
-
-import difflib
-import inspect
 import json
-import logging
 import os
-import random
-import re
+import requests
 import subprocess
 import sys
 import textwrap
-import threading
+
 import time
 import traceback
-from enum import Enum
-from json import JSONDecodeError
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from json import JSONDecodeError
+import re
+import inspect
+import random
+from enum import Enum
+import logging
 from uuid import uuid4
-
-import requests
+import threading
+from pydantic import BaseModel
 
 run_id = None
 agent_start_time = None
 _current_tool_manager = None
+
 DEFAULT_PROXY_URL = os.getenv("SANDBOX_PROXY_URL", "http://sandbox_proxy")
 DEFAULT_TIMEOUT = int(os.getenv("AGENT_TIMEOUT", "2200"))
 PROBLEM_TYPE_CREATE = "CREATE"
@@ -31,11 +31,10 @@ PROBLEM_TYPE_FIX = "FIX"
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
-
 for h in list(logger.handlers):
     logger.removeHandler(h)
 
-formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 stream_handler = logging.StreamHandler(sys.stdout)
 stream_handler.setLevel(logging.DEBUG)
 stream_handler.setFormatter(formatter)
@@ -57,12 +56,11 @@ AGENT_MODELS = [
     for _ in range(2)
 ]
 
-STOP_INSTRUCTION = textwrap.dedent("""
-# 🎯 RESPONSE REQUIREMENTS
-- DO NOT generate `observation:` - it will be provided by the system
-- You can make MULTIPLE tool calls in one response using tool_call_1, tool_call_2, tool_call_3, etc.
-- For efficiency: Batch related operations together (e.g., edit + test in ONE response)
-- Format: next_thought: ... followed by one or more tool_call_N blocks
+FIX_TASK_INSTANCE_PROMPT_TEMPLATE = textwrap.dedent("""
+Now let's start.
+```
+{problem_statement}
+```
 """)
 
 DO_NOT_REPEAT_TOOL_CALLS = textwrap.dedent("""
@@ -75,12 +73,14 @@ Try a different approach:
 3. If tests failed, try a different fix approach
 """)
 
-FIX_TASK_INSTANCE_PROMPT_TEMPLATE = textwrap.dedent("""
-Now let's start.
-```
-{problem_statement}
-```
+STOP_INSTRUCTION = textwrap.dedent("""
+# 🎯 RESPONSE REQUIREMENTS
+- DO NOT generate `observation:` - it will be provided by the system
+- You can make MULTIPLE tool calls in one response using tool_call_1, tool_call_2, tool_call_3, etc.
+- For efficiency: Batch related operations together (e.g., edit + test in ONE response)
+- Format: next_thought: ... followed by one or more tool_call_N blocks
 """)
+
 
 FIX_TASK_SYSTEM_PROMPT = textwrap.dedent("""
 Role: You are a senior bug-fix engineer working on an open-source repository.
@@ -134,8 +134,9 @@ Carefully read the issue and think hard about a plan to solve it before coding.
 - Revisit your assumptions if unexpected behavior occurs.
 
 ## 6. Testing
-- Run tests frequently using the available testing tools (for example, by calling the `run_code` tool).
+- Run tests frequently using the available testing tools (for example, by calling the `run_code` or `run_existing_tests` tools).
 - After each change, verify correctness by running relevant tests via the testing tool rather than invoking shell commands directly.
+- Use `run_existing_tests` to run the project's existing test suite and validate your changes.
 - If tests fail, analyze failures and revise your patch.
 - Write additional tests if needed to capture important behaviors or edge cases.
 - Ensure all tests pass before finalizing.
@@ -157,23 +158,13 @@ You have access to the following tools:-
 {tools_docs}
 
 # Tool Usage Guidelines
-- Start with exploration:
-`list_directory_structure` - See what files exist
-`search_in_all_files_content` - Find relevant code (functions, errors, patterns)
-`get_file_content` - Read specific files or sections
-
-- For deeper understanding:
-`summarize_file` - Quick overview of large files
-`analyze_file_structure` - Detailed analysis of complex code
-`get_function_body` - Extract specific functions/methods
-
-- Make changes and test:
-`apply_code_edit` - Fix code (use precise search/replace)
-`run_code` - Test your changes (ALWAYS test after editing!)
-`create_new_file` - Add new files if needed
-
-- When done:
-`finish` - Only when everything works and all tests pass
+- Use appropriate tools to gather context before making changes.
+- **Choose the right tool for the job**:
+  - Use `get_file_content` for reading arbitrary file sections, entire files, or specific code areas.
+- If required parameters are missing, infer them from the problem statement and code.
+- Use exact values provided by the user (especially in quotes).
+- Don't make up values for or ask about optional parameters.
+- Use `search_in_all_files_content` to find all occurrences of an issue before fixing.
 
 # Critical Requirements
 - Fix must be backward compatible unless stated otherwise.
@@ -191,7 +182,7 @@ Here is the problem statement:
 # Response Format Requirements
 {format_prompt}
 """)
-
+ 
 FORMAT_PROMPT = textwrap.dedent("""
 **CRITICAL: You can make MULTIPLE tool calls in ONE response for efficiency!**
 ## Response Formats
@@ -224,7 +215,7 @@ tool_call_1:
     tool_args: {"file_path": "abcd.py", "search": "old_code", "replace": "fixed_code"}
 tool_call_2:
     tool_name: run_code
-    tool_args: {"file_path": "file.js", "run_command": ["node", "file.js"]}
+    tool_args: {"content": "test_content", "file_path": "file.js"}
 ✅ **Good - Batch Multiple Searches**:
 next_thought: I need to find all references to the function
 tool_call_1:
@@ -251,7 +242,7 @@ next_tool_name: run_code
 - All JSON must be properly formatted with quotes
 - Tool names must match exactly (case-sensitive)
 """)
-
+ 
 VERSION_COMPATIBILITY_FIX = """
 import sys, pytest, collections, collections.abc, urllib3.exceptions, _pytest.pytester, numpy;
 collections.Mapping = collections.abc.Mapping;
@@ -280,31 +271,12 @@ except ImportError:
     get_language = None
 
 _codeparse_util_language_cache = {}
-
-
+ 
 class CodeParseUtil:
     """Utility class for parsing and extracting code from files and patches(replace ast.parse functionality to work with any languages powered by LLMs)"""
     def __init__(self):
         self._parsers = {}
-    
-    def _get_parser(self, language: str):
-        if Parser is None or get_language is None:
-            return None
-        if language not in self._parsers:
-            try:
-                lang_obj = get_language(language)
-                if lang_obj is None:
-                    return None
-                parser = Parser(lang_obj)
-                self._parsers[language] = parser
-            except Exception as e:
-                logger.warning(f"Error creating parser for {language}: {e}")
-                return None
-        return self._parsers[language]
         
-    def _is_identifier_node(self, node) -> bool:
-        return "identifier" in node.type.lower()
-    
     def _classify_node_type(self, node) -> tuple[str, int | None]:
         node_type_str = node.type.lower()
         if "function" in node_type_str or "method" in node_type_str:
@@ -319,58 +291,68 @@ class CodeParseUtil:
             return ("class", None)
         return ("other", None)
 
-    def detect_language(self, source: str, file_path: str | None = None) -> str | None:
+    def _get_parser(self, language: str):
+        if Parser is None or get_language is None:
+            return None
+        if language not in self._parsers:
+            try:
+                lang_obj = get_language(language)
+                if lang_obj is None:
+                    return None 
+                parser = Parser(lang_obj)
+                self._parsers[language] = parser
+            except Exception as e:
+                logger.warning(f"Error creating parser for {language}: {e}")
+                return None
+        return self._parsers[language]
+         
+    def _is_identifier_node(self, node) -> bool:
+        return "identifier" in node.type.lower()
+
+    def check_language(self, source: str, file_path: str | None = None) -> str | None:
         global _codeparse_util_language_cache
         if file_path and not os.path.exists(file_path) or not source or not source.strip():
             return None
         if file_path:
             file_path = os.path.abspath(file_path) if file_path else None
             if file_path and file_path in _codeparse_util_language_cache:
-                return _codeparse_util_language_cache[file_path]
+                return _codeparse_util_language_cache[file_path] 
         stripped_source = source.strip()
         sample = stripped_source if len(stripped_source) <= 1000 else f"{stripped_source[:500]}\n\n... [middle content omitted] ...\n\n{stripped_source[-500:]}"
         prompt = f"""Detect the programming language of the following code sample.
-
-        Analyze the code and determine which language it is. Return ONLY one of these three options:
-        - "python" if the code is Python
-        - "javascript" if the code is JavaScript
-        - "other" if it's any other language
+        Analyze the code and determine which programming language it is written in.
+        Return ONLY the language name in lowercase.
+        If you cannot determine the language, return "unknown".
 
         Code sample:
         ```
         {sample}
         ```
 
-        Return ONLY the language name (python, javascript, or other), no other text or explanation."""
+        Return ONLY the language name in lowercase, no other text or explanation."""
         
-        retry = 0
-        messages = [{"role": "user", "content": prompt}]
-        models_to_try = [QWEN_MODEL_NAME, GLM_MODEL_NAME]
+        retry = 0 
+        messages = [{"role": "user", "content": prompt}] 
+        models_to_try = [KIMI_MODEL_NAME, GLM_MODEL_NAME]
         while retry < 3:
             try:
                 result, _ = EnhancedNetwork.make_request(messages=messages, model=models_to_try[retry % len(models_to_try)], temperature=0.0)
                 cleaned = result.strip().lower()
-                cleaned = cleaned.removeprefix("```").removesuffix("```").strip()
-                cleaned = cleaned.strip('"').strip("'").strip()
+                cleaned = cleaned.removeprefix("```").removesuffix("```").strip() 
+                cleaned = cleaned.strip('"').strip("'").strip() 
 
-                if cleaned in ['python', 'javascript', 'other']:
-                    detected_language = cleaned if cleaned != 'other' else None
+                if cleaned and ' ' not in cleaned and cleaned.isalpha():
+                    detected_language = cleaned if cleaned != 'unknown' else None
                 else:
-                    if 'python' in cleaned:
-                        detected_language = 'python'
-                    elif 'javascript' in cleaned:
-                        detected_language = 'javascript'
-                    else:
-                        retry += 1
-                        if retry < 3:
-                            messages.append({"role": "assistant", "content": result})
-                            messages.append({"role": "user", "content": "Please return ONLY one word: 'python', 'javascript', or 'other'. No other text."})
-                            time.sleep(1)
-                        continue
+                    retry += 1
+                    if retry < 3:
+                        messages.append({"role": "assistant", "content": result})
+                        messages.append({"role": "user", "content": "Please return ONLY the language name as a single word in lowercase. No other text."})
+                        time.sleep(1)
+                    continue
                 
                 if file_path:
                     _codeparse_util_language_cache[file_path] = detected_language
-                
                 return detected_language
                         
             except Exception as e:
@@ -379,9 +361,8 @@ class CodeParseUtil:
                 if retry < 3:
                     time.sleep(1)
                 continue
-        
         return None
-
+ 
     def _find_specific_function(self, node, source_lines: list[str], target_qualified: str, target_simple: str, class_name: str = "", parent_node = None) -> dict | None:
         if not node.children:
             return None
@@ -408,6 +389,7 @@ class CodeParseUtil:
                     result = self._find_specific_function(child, source_lines, target_qualified, target_simple, new_class_name, node)
                     if result is not None:
                         return result
+
         elif node_type == "function":
             name = internal_name = None
             if name_child_index is not None and name_child_index < len(node.children):
@@ -457,11 +439,12 @@ class CodeParseUtil:
         except Exception as e:
             logger.warning(f"Error reading file {file_path}: {e}")
             return ""
+
         if not source or Parser is None:
             return ""
         try:
             source_bytes, source_lines = bytes(source, 'utf8'), source.splitlines()
-            language = self.detect_language(source, file_path=file_path)
+            language = self.check_language(source, file_path=file_path)
             if not language:
                 return ""
             parser = self._get_parser(language)
@@ -472,13 +455,111 @@ class CodeParseUtil:
             func_info = self._find_specific_function(tree.root_node, source_lines, target_qualified, target_simple)
             if func_info is None:
                 return ""
-            start_idx, end_idx = func_info['start_line'] - 1, func_info['end_line'] - 1
-            if 0 <= start_idx < len(source_lines) and 0 <= end_idx < len(source_lines):
+            start_idx, end_idx = func_info['start_line'] - 1, func_info['end_line'] - 1 
+            if 0 <= start_idx < len(source_lines) and 0 <= end_idx < len(source_lines): 
                 body_lines = source_lines[start_idx:end_idx + 1]
                 return '\n'.join(f"{start_idx + i + 1}| {line}" for i, line in enumerate(body_lines)) if add_line_numbers else '\n'.join(body_lines)
         except Exception as e:
             logger.warning(f"Error finding function {function_name} in {file_path}: {e}")
         return ""
+
+    def _get_definition_line(self, node, source_lines: list[str], include_at_lines: bool = False) -> tuple[str, bool]:
+        at_start = node.start_point[0]
+        starts_with_at = False
+        if include_at_lines:
+            for i in range(at_start - 1, -1, -1):
+                if source_lines[i].strip().startswith('@'): 
+                    at_start, starts_with_at = i, True 
+                elif source_lines[i].strip():
+                    break
+        if at_start < len(source_lines):
+            line = source_lines[at_start].strip()
+            if line.startswith('@') and not include_at_lines:
+                starts_with_at = True
+                for i in range(at_start + 1, len(source_lines)):
+                    next_line = source_lines[i].strip()
+                    if next_line and not next_line.startswith('@'):
+                        return (next_line, False)
+            if line.startswith('@'):
+                starts_with_at = True 
+            return (line, starts_with_at) 
+        return ("", False)
+        
+    def _extract_skeleton_structure(self, node, source_lines: list[str], classes: list, functions: list, class_name: str = "", current_class_methods: list = None, parent_node = None, processed_nodes = None, processed_classes = None):
+        if processed_nodes is None:
+            processed_nodes = set()
+        if processed_classes is None:
+            processed_classes = set()
+        node_key = (node.start_point[0], node.start_point[1], node.end_point[0], node.end_point[1])
+        if node_key in processed_nodes:
+            return
+        processed_nodes.add(node_key)
+        if not node.children: return
+        node_type, name_child_index = self._classify_node_type(node)
+        if node_type == "class":
+            name = None
+            if name_child_index is not None and name_child_index < len(node.children):
+                name_child = node.children[name_child_index]
+                name_start, name_end = name_child.start_point, name_child.end_point
+                if name_start[0] < len(source_lines): 
+                    line = source_lines[name_start[0]] 
+                    name = line[name_start[1]:name_end[1]].strip() if name_start[0] == name_end[0] else line[name_start[1]:].strip()
+            if not name and parent_node:
+                for child in parent_node.children:
+                    if self._is_identifier_node(child) and child != node:
+                        name_start, name_end = child.start_point, child.end_point
+                        if name_start[0] < len(source_lines):
+                            line = source_lines[name_start[0]]
+                            name = line[name_start[1]:name_end[1]].strip() if name_start[0] == name_end[0] else line[name_start[1]:].strip()
+                            if name: break
+            if name:
+                class_line = node.start_point[0] + 1
+                class_key = (name, class_line)
+                if class_key not in processed_classes:
+                    processed_classes.add(class_key)
+                    def_line, starts_with_at = self._get_definition_line(node, source_lines)
+                    if starts_with_at:
+                        return
+                    methods = []
+                    new_class_name = f"{class_name}.{name}" if class_name else name
+                    for child in node.children:
+                        self._extract_skeleton_structure(child, source_lines, classes, functions, new_class_name, methods, node, processed_nodes, processed_classes)
+                    classes.append({'name': name, 'line': class_line, 'definition': def_line, 'methods': methods})
+                return
+
+        elif node_type == "function":
+            name = None
+            internal_name = None
+            if name_child_index is not None and name_child_index < len(node.children):
+                name_child = node.children[name_child_index]
+                name_start, name_end = name_child.start_point, name_child.end_point 
+                if name_start[0] < len(source_lines):
+                    line = source_lines[name_start[0]]
+                    internal_name = line[name_start[1]:name_end[1]].strip() if name_start[0] == name_end[0] else line[name_start[1]:].strip()
+            
+            if parent_node:
+                for child in parent_node.children:
+                    if self._is_identifier_node(child) and child != node:
+                        name_start, name_end = child.start_point, child.end_point
+                        if name_start[0] < len(source_lines):
+                            line = source_lines[name_start[0]]
+                            name = line[name_start[1]:name_end[1]].strip() if name_start[0] == name_end[0] else line[name_start[1]:].strip()
+                            if name: break
+
+            if not name:
+                name = internal_name
+            if name:
+                def_line, starts_with_at = self._get_definition_line(node, source_lines)
+                if starts_with_at:
+                    return
+                func_info = {'name': name, 'line': node.start_point[0] + 1, 'definition': def_line}
+                if current_class_methods is not None:
+                    current_class_methods.append(func_info)
+                else: 
+                    functions.append(func_info) 
+                return
+        for child in node.children:
+            self._extract_skeleton_structure(child, source_lines, classes, functions, class_name, current_class_methods, node, processed_nodes, processed_classes)
 
 
 class SearchManager:
@@ -495,10 +576,11 @@ class SearchManager:
             )
         except Exception as e:
             return f"Error: Failed to execute grep command: {e}"
-        if result.returncode > 1:
+        if result.returncode > 1: 
             error_msg = result.stderr.strip() or "Unknown error"
             return f"Error: Grep command failed with return code {result.returncode}: {error_msg}"
         output = result.stdout
+
         if not output.strip():
             return "No matches found for pattern in codebase."
         if Utils.count_tokens(output) > 3000:
@@ -509,7 +591,7 @@ class SearchManager:
         def extract_matches(filepath, term, max_output_lines=1000):
             try:
                 with open(filepath, "r", encoding="utf-8") as f:
-                    lines = f.read().splitlines()
+                    lines = f.read().splitlines() 
             except Exception as e:
                 return f"Error reading '{filepath}': {e}"
 
@@ -537,173 +619,26 @@ class SearchManager:
             return "Search results are too long. Please refine your search term into more specific terms."
         return output
 
+class TestManager:
+    def __init__(self, runner_hint: str | None = None, runner_mode_hint: str | None = None, file_ops: "FileOperationsUtil" = None):
+        self.runner_hint = runner_hint 
+        self.runner_mode_hint = runner_mode_hint 
+        self.file_ops = file_ops
 
-class ModelSwitcher:
-    """
-    Intelligent model switching strategy based on research:
-    - Error-type aware routing (MixLLM approach)
-    - Performance tracking per error type
-    - Context-aware fallback chains
-    - Exponential backoff with smart model selection
-    """
-    def __init__(self):
-        # Track model performance by error type (error_type -> {model: success_count})
-        self.model_performance: Dict[str, Dict[str, int]] = {}
-        # Track recent failures to avoid immediate retry on same model
-        self.recent_failures: List[tuple[str, str]] = []  # (model, error_type)
-        self.max_recent_failures = 10
-        
-        # Error-type specific fallback chains (prioritized order)
-        # Based on research: different errors benefit from different model characteristics
-        self.error_fallback_chains = {
-            "RATE_LIMIT_EXCEEDED": [KIMI_MODEL_NAME, DEEPSEEK_MODEL_NAME, QWEN_MODEL_NAME, GLM_MODEL_NAME],
-            "TIMEOUT": [DEEPSEEK_MODEL_NAME, QWEN_MODEL_NAME, KIMI_MODEL_NAME, GLM_MODEL_NAME],
-            "NETWORK_ERROR": [GLM_MODEL_NAME, DEEPSEEK_MODEL_NAME, QWEN_MODEL_NAME, KIMI_MODEL_NAME],
-            "INVALID_RESPONSE_FORMAT": [QWEN_MODEL_NAME, GLM_MODEL_NAME, DEEPSEEK_MODEL_NAME, KIMI_MODEL_NAME],
-            "INCOMPLETE_RESPONSE": [QWEN_MODEL_NAME, GLM_MODEL_NAME, KIMI_MODEL_NAME, DEEPSEEK_MODEL_NAME],
-            "RESERVED_TOKEN_PRESENT": [DEEPSEEK_MODEL_NAME, QWEN_MODEL_NAME, GLM_MODEL_NAME, KIMI_MODEL_NAME],
-            "EMPTY_RESPONSE": [GLM_MODEL_NAME, KIMI_MODEL_NAME, DEEPSEEK_MODEL_NAME, QWEN_MODEL_NAME],
-            "UNKNOWN": [QWEN_MODEL_NAME, DEEPSEEK_MODEL_NAME, KIMI_MODEL_NAME, GLM_MODEL_NAME],
-        }
-        
-        # Default fallback chain (round-robin from AGENT_MODELS)
-        self.default_fallback = AGENT_MODELS.copy()
-    
-    def get_next_model(self, current_model: str, error_type: str = None, attempt: int = 0) -> str:
-        """
-        Get next model based on error type and performance history.
-        
-        Strategy:
-        1. If error_type specified, use error-specific fallback chain
-        2. Avoid recently failed (model, error) combinations
-        3. Prefer models with better performance for this error type
-        4. Fallback to round-robin if no specific strategy
-        """
-        # Clean recent failures if too many
-        if len(self.recent_failures) > self.max_recent_failures:
-            self.recent_failures = self.recent_failures[-self.max_recent_failures:]
-        
-        # Get error-specific fallback chain
-        if error_type and error_type in self.error_fallback_chains:
-            fallback_chain = self.error_fallback_chains[error_type]
-        else:
-            fallback_chain = self.default_fallback
-        
-        # Filter out recently failed models for this error type
-        # If error_type is None, filter by model only (any error type)
-        if error_type:
-            recent_failed_models = {
-                model for model, err in self.recent_failures[-3:] 
-                if err == error_type
-            }
-        else:
-            # For None error_type, avoid models that failed recently for any reason
-            recent_failed_models = {
-                model for model, err in self.recent_failures[-3:]
-            }
-        
-        # Try to find a model not in recent failures
-        for model in fallback_chain:
-            if model not in recent_failed_models:
-                # Check performance history if available
-                if error_type and error_type in self.model_performance:
-                    perf = self.model_performance[error_type].get(model, 0)
-                    # Prefer models with better performance, but don't exclude others
-                    if perf >= 0:  # Only exclude if negative (many failures)
-                        return model
-                else:
-                    return model
-        
-        # If all models recently failed, use round-robin with offset
-        if current_model in fallback_chain:
-            current_idx = fallback_chain.index(current_model)
-            next_idx = (current_idx + attempt + 1) % len(fallback_chain)
-            return fallback_chain[next_idx]
-        
-        # Final fallback: round-robin from AGENT_MODELS
-        if current_model in AGENT_MODELS:
-            current_idx = AGENT_MODELS.index(current_model)
-            next_idx = (current_idx + attempt + 1) % len(AGENT_MODELS)
-            return AGENT_MODELS[next_idx]
-        
-        # Ultimate fallback
-        return fallback_chain[attempt % len(fallback_chain)]
-    
-    def record_success(self, model: str, error_type: str = None):
-        """Record successful model usage for performance tracking."""
-        if error_type:
-            if error_type not in self.model_performance:
-                self.model_performance[error_type] = {}
-            self.model_performance[error_type][model] = \
-                self.model_performance[error_type].get(model, 0) + 1
-        else:
-            # Track general success (no specific error type)
-            # This helps build overall model preference
-            if "GENERAL" not in self.model_performance:
-                self.model_performance["GENERAL"] = {}
-            self.model_performance["GENERAL"][model] = \
-                self.model_performance["GENERAL"].get(model, 0) + 1
-    
-    def record_failure(self, model: str, error_type: str = None):
-        """Record failed model usage."""
-        if error_type:
-            # Track in recent failures
-            self.recent_failures.append((model, error_type))
-            
-            # Update performance (decrement success count)
-            if error_type not in self.model_performance:
-                self.model_performance[error_type] = {}
-            self.model_performance[error_type][model] = \
-                self.model_performance[error_type].get(model, 0) - 1
-        else:
-            # Track general failure
-            if "GENERAL" not in self.model_performance:
-                self.model_performance["GENERAL"] = {}
-            self.model_performance["GENERAL"][model] = \
-                self.model_performance["GENERAL"].get(model, 0) - 1
-    
-    def get_adaptive_delay(self, error_type: str, attempt: int, base_delay: float = 1.0) -> float:
-        """
-        Calculate adaptive delay based on error type and attempt number.
-        Implements exponential backoff with error-type specific adjustments.
-        """
-        # Base exponential backoff
-        delay = base_delay * (1.5 ** attempt)
-        
-        # Error-type specific adjustments
-        if error_type == "RATE_LIMIT_EXCEEDED":
-            # Longer delay for rate limits
-            delay *= 2.0
-        elif error_type == "TIMEOUT":
-            # Moderate delay for timeouts
-            delay *= 1.5
-        elif error_type == "NETWORK_ERROR":
-            # Longer delay for network issues
-            delay *= 2.5
-        
-        # Cap maximum delay
-        max_delay = 30.0
-        return min(delay, max_delay)
-    
-    def get_statistics(self) -> dict:
-        """
-        Get ModelSwitcher performance statistics for monitoring/debugging.
-        Returns a summary of model performance by error type.
-        """
-        stats = {
-            "model_performance": dict(self.model_performance),
-            "recent_failures_count": len(self.recent_failures),
-            "recent_failures": self.recent_failures[-5:] if self.recent_failures else []
-        }
-        return stats
-    
-    def reset_statistics(self):
-        """Reset performance statistics (useful for new workflow runs)."""
-        self.model_performance.clear()
-        self.recent_failures.clear()
-
-_model_switcher = ModelSwitcher()
-
+    def run_code(self, content: str, file_path: str, generated_test_files: list, run_command: list[str]) -> str:
+        if file_path.endswith((".py", ".pyw", ".pyx", ".pyi", ".pxd", ".pxi", ".pyz")):
+            content = VERSION_COMPATIBILITY_FIX + "\n\n" + content
+        self.file_ops.save(file_path, content)
+        generated_test_files.append(file_path)
+        try:
+            result = subprocess.run(
+                run_command, capture_output=True, text=True, check=False, timeout=60
+            )
+            if result.returncode != 0:
+                return f"Error running code: {result.stderr}"
+            return f"{result.stdout}\n" 
+        except Exception as e:
+            return f"Error: {e}" 
 
 class EnhancedNetwork:
     @classmethod
@@ -720,8 +655,8 @@ class EnhancedNetwork:
         if json_str:
             try:
                 tool_args = json.loads(json_str)
-                return {"tool_name": tool_name, "tool_args": tool_args}
-            except json.JSONDecodeError:
+                return {"tool_name": tool_name, "tool_args": tool_args} 
+            except json.JSONDecodeError: 
                 try:
                     tool_args = json.loads(json_str.replace("'", '"'))
                     return {"tool_name": tool_name, "tool_args": tool_args}
@@ -737,8 +672,8 @@ class EnhancedNetwork:
         for i in range(start_pos, len(text)):
             c = text[i]
             if escape_next:
-                escape_next = False
-                continue
+                escape_next = False 
+                continue 
             if c == "\\":
                 escape_next = True
                 continue
@@ -747,8 +682,8 @@ class EnhancedNetwork:
                 continue
             if not in_string:
                 if c == "{":
-                    if start == -1:
-                        start = i
+                    if start == -1: 
+                        start = i 
                     brace_count += 1
                 elif c == "}":
                     brace_count -= 1
@@ -763,8 +698,8 @@ class EnhancedNetwork:
         try:
             response = requests.get(url)
             response.raise_for_status()
-            usage_info = response.json()
-            if isinstance(usage_info, dict):
+            usage_info = response.json() 
+            if isinstance(usage_info, dict): 
                 return usage_info
             return {"used_cost_usd": 0, "max_cost_usd": float("inf")}
         except Exception:
@@ -776,9 +711,9 @@ class EnhancedNetwork:
         messages: list[dict],
         model: str,
         run_id: str = str(uuid4()),
-        temperature: float = 0.0,
+        temperature: float = 0.0, 
     ) -> dict:
-        models = [model] if isinstance(model, str) else model
+        models = [model] if isinstance(model, str) else model 
         cleaned_msgs = [
             {"role": m["role"], "content": m.get("content", "")}
             for m in messages
@@ -794,23 +729,28 @@ class EnhancedNetwork:
         return result
 
     @classmethod
+    def is_http_response(cls, raw_text: str):
+        if "API request failed with status 429" in raw_text:
+            return False, cls.ErrorType.RATE_LIMIT_EXCEEDED.name
+        if "Read timed out" in raw_text:
+            return False, cls.ErrorType.TIMEOUT.name
+        if "HTTP ERROR: Request failed for model" in raw_text:
+            return False, cls.ErrorType.NETWORK_ERROR.name
+        return True, None
+
+    @classmethod
     def make_request(
         cls,
-        messages: list,
-        model: str,
+        messages: list, 
+        model: str, 
         attempt: int = 0,
         temperature: float = 0.0,
-        timeout: int = 150,
+        timeout: int = 60,
         tool_mode: str = "none",
         tool_docs: list = [],
-    ):
+    ) -> tuple[str, list]:
         global run_id, DEFAULT_TIMEOUT, agent_start_time
         url = f"{DEFAULT_PROXY_URL.rstrip('/')}/api/inference"
-        timeout = int(os.getenv("AGENT_TIMEOUT", str(DEFAULT_TIMEOUT))) - 200
-        if agent_start_time is not None:
-            elapsed_time = time.time() - agent_start_time
-            if elapsed_time >= timeout:
-                raise RuntimeError(f"HTTP ERROR: Agent execution timeout after {elapsed_time:.2f} seconds (limit: {DEFAULT_TIMEOUT} seconds)")
         attempts = max(1, attempt or 1)
         request_data = {
             "evaluation_run_id": run_id if run_id else str(uuid4()),
@@ -824,7 +764,7 @@ class EnhancedNetwork:
         for i in range(attempts):
             try:
                 resp = requests.post(
-                    url, json=request_data, timeout=(30, timeout), headers=headers
+                    url, json=request_data, timeout=timeout, headers=headers
                 )
                 resp.raise_for_status()
                 try:
@@ -835,9 +775,9 @@ class EnhancedNetwork:
                     continue
                 try:
                     raw_text = resp_json["content"]
-                    tool_calls = resp_json["tool_calls"]
+                    tool_calls = resp_json["tool_calls"] 
                 except Exception:
-                    raise RuntimeError(
+                    raise RuntimeError( 
                         f"HTTP ERROR: Response Parse Error timeout for model {model} after {attempts} attempts"
                     )
                 if (tool_mode == "none" and not raw_text) or (
@@ -862,8 +802,8 @@ class EnhancedNetwork:
             except requests.exceptions.HTTPError as e:
                 status_code = e.response.status_code if e.response is not None else "unknown"
                 if status_code == 504:
-                    if i >= attempts - 1:
-                        raise RuntimeError(
+                    if i >= attempts - 1: 
+                        raise RuntimeError( 
                             f"HTTP ERROR 504: Gateway Timeout for model {model} after {attempts} attempts: {e}"
                         )
                     time.sleep(1)
@@ -885,32 +825,22 @@ class EnhancedNetwork:
     @classmethod
     def parse_malformed_json(cls, arguments: list[str], json_string: str) -> dict | str:
         pattern = r",\s*".join(rf'"{k}": (.*)' for k in arguments)
-        match = re.search(pattern, json_string)
+        match = re.search(pattern, json_string) 
         if not match:
             return f"Error: {json_string} can not match pattern {pattern}"
         return {
-            k: match.group(i + 1).strip().strip('"').replace("\\n", "\n")
+            k: match.group(i + 1).strip().strip('"').replace("\\n", "\n") 
             for i, k in enumerate(arguments)
         }
-
-    @classmethod
-    def is_http_response(cls, raw_text: str):
-        if "API request failed with status 429" in raw_text:
-            return False, cls.ErrorType.RATE_LIMIT_EXCEEDED.name
-        if "Read timed out" in raw_text:
-            return False, cls.ErrorType.TIMEOUT.name
-        if "HTTP ERROR: Request failed for model" in raw_text:
-            return False, cls.ErrorType.NETWORK_ERROR.name
-        return True, None
 
     @classmethod
     def _request_next_action_with_retry(
         cls,
         messages: dict,
         models: list[str],
-        max_retries: int = 3,
+        max_retries: int = 3, 
         base_delay: float = 1.0,
-        temperature: float = 0.0,
+        temperature: float = 0.0, 
     ) -> str:
         raw_text = None
         error_counter = cls.get_error_counter()
@@ -940,9 +870,9 @@ class EnhancedNetwork:
                 is_504_error = "504" in error_body or "HTTP ERROR 504" in error_body or "Gateway Timeout" in error_body
                 if "Agent execution timeout" in error_body:
                     raise RuntimeError(error_body)
-                if is_504_error and current_model_idx < len(models) - 1:
+                if is_504_error and current_model_idx < len(models) - 1: 
                     current_model_idx += 1
-                    time.sleep(3)
+                    time.sleep(3) 
                     continue
                 if attempt < max_retries - 1:
                     matched = False
@@ -970,8 +900,8 @@ class EnhancedNetwork:
                         )
                     time.sleep(3)
                     continue
-                else:
-                    error_counter[cls.ErrorType.TIMEOUT.name] += 1
+                else: 
+                    error_counter[cls.ErrorType.TIMEOUT.name] += 1 
                     raise RuntimeError(error_body)
         return (
             next_thought,
@@ -983,6 +913,22 @@ class EnhancedNetwork:
             messages,
             used_model,
         )
+
+    @classmethod
+    def parse_next_tool_args(cls, tool_name: str, next_tool_args: str) -> dict | str:
+        next_tool_args = next_tool_args.replace("```json", "").strip("```")
+        try:
+            return Utils.load_json(next_tool_args.strip())
+        except JSONDecodeError:
+            try:
+                return cls.parse_malformed_json(
+                    EnhancedToolManager.get_tool_args_for_tool(
+                        tool_name, required=True
+                    ),
+                    next_tool_args,
+                )
+            except (EnhancedToolManager.Error, Exception):
+                raise Exception(f"Invalid JSON: {next_tool_args}")
 
     @classmethod
     def sanitise_text_resp(cls, text_resp: str) -> str:
@@ -1017,22 +963,6 @@ class EnhancedNetwork:
         return text_resp
 
     @classmethod
-    def parse_next_tool_args(cls, tool_name: str, next_tool_args: str) -> dict | str:
-        next_tool_args = next_tool_args.replace("```json", "").strip("```")
-        try:
-            return Utils.load_json(next_tool_args.strip())
-        except JSONDecodeError:
-            try:
-                return cls.parse_malformed_json(
-                    EnhancedToolManager.get_tool_args_for_tool(
-                        tool_name, required=True
-                    ),
-                    next_tool_args,
-                )
-            except (EnhancedToolManager.Error, Exception):
-                raise Exception(f"Invalid JSON: {next_tool_args}")
-
-    @classmethod
     def is_valid_response(cls, raw_text: str) -> bool:
         if isinstance(raw_text, dict) and raw_text.get("error"):
             return False, cls.ErrorType.EMPTY_RESPONSE.name
@@ -1042,10 +972,10 @@ class EnhancedNetwork:
         has_next_tool_name = "next_tool_name" in lower or "<next_tool_name>" in lower
         has_next_tool_args = "next_tool_args" in lower or "<next_tool_args>" in lower
         valid_ending = (
-            stripped.endswith("}")
+            stripped.endswith("}") 
             or stripped.endswith("}]")
             or stripped.endswith("</next_tool_args>")
-            or stripped.endswith(">")
+            or stripped.endswith(">") 
         )
         if has_next_thought and has_next_tool_name and has_next_tool_args and not valid_ending:
             return False, cls.ErrorType.INCOMPLETE_RESPONSE.name
@@ -1074,10 +1004,10 @@ class EnhancedNetwork:
         for pat in [
             r"next_thought\s*:\s*(.*?)(?=\n(?:tool_call_|next_tool_name:|$))",
             r"next_thought\s*:\s*(.*?)(?=\ntool_call_)",
-            r"next_thought\s*:\s*(.*?)(?=\nnext_tool_name:)",
+            r"next_thought\s*:\s*(.*?)(?=\nnext_tool_name:)", 
             r"next_thought\s*:\s*(.*)"
         ]:
-            match = re.search(pat, text_resp, re.DOTALL | re.IGNORECASE)
+            match = re.search(pat, text_resp, re.DOTALL | re.IGNORECASE) 
             if match:
                 candidate = match.group(1).strip()
                 if candidate and len(candidate) > 2:
@@ -1100,8 +1030,8 @@ class EnhancedNetwork:
             tool_names = [c["tool_name"] for c in tool_calls]
             tool_args_list = [c["tool_args"] for c in tool_calls]
             if len(tool_names) == 1:
-                return next_thought, tool_names[0], tool_args_list[0], error_msg
-            return next_thought, tool_names, tool_args_list, error_msg
+                return next_thought, tool_names[0], tool_args_list[0], error_msg 
+            return next_thought, tool_names, tool_args_list, error_msg 
 
         if "next_tool_name:" in text_resp and "next_tool_args:" in text_resp:
             name_idx = text_resp.find("next_tool_name:")
@@ -1122,8 +1052,8 @@ class EnhancedNetwork:
                     if len(next_tool_names) == 1:
                         return next_thought, next_tool_names[0], next_tool_args_list[0], error_msg
                     return next_thought, next_tool_names, next_tool_args_list, error_msg
-                except (JSONDecodeError, Exception) as e:
-                    error_msg = f"Invalid JSON in tool args: {str(e)}"
+                except (JSONDecodeError, Exception) as e: 
+                    error_msg = f"Invalid JSON in tool args: {str(e)}" 
                     return next_thought, None, None, error_msg
 
         if "next_thought:" not in text_resp:
@@ -1137,69 +1067,68 @@ class EnhancedNetwork:
         return next_thought, None, None, error_msg
 
     @classmethod
-    def fix_json_string_with_llm(cls,json_string:str,attempt:int=0)->dict:
-        """
-        Fix JSON string using LLM with intelligent model switching.
-        Uses QWEN as primary (good at structured output) with error-aware fallback.
-        """
-        messages=[
-            {"role":"system", "content":"Fix the json string sent by the user.  Reply only with the json string and nothing else."},
-            {"role":"user", "content":json_string}
+    def fix_json_string_with_llm(cls, json_string: str, attempt: int = 0) -> dict:
+        messages = [
+            {
+                "role": "system",
+                "content": "Fix the json string sent by the user.  Reply only with the json string and nothing else.",
+            },
+            {"role": "user", "content": json_string},
         ]
-
-        selected_model = QWEN_MODEL_NAME  # Primary choice for structured output
-        retry = 0
-        last_error_type = None
-        while retry < 10:
+        selected_model = QWEN_MODEL_NAME
+        retry = 0 
+        while retry < 5: 
             try:
-                response, _ = cls.make_request(messages, model=selected_model)                
-                # Record success - always record to build performance history
-                if last_error_type:
-                    _model_switcher.record_success(selected_model, last_error_type)
-                else:
-                    _model_switcher.record_success(selected_model, None)
+                response, _ = cls.make_request(messages, model=selected_model)
                 break
-            except Exception as e:
+            except Exception:
                 retry += 1
-                error_body = str(e)
-                # Extract error type for intelligent switching
-                if "RATE_LIMIT_EXCEEDED" in error_body:
-                    last_error_type = "RATE_LIMIT_EXCEEDED"
-                elif "TIMEOUT" in error_body:
-                    last_error_type = "TIMEOUT"
-                elif "NETWORK_ERROR" in error_body:
-                    last_error_type = "NETWORK_ERROR"
-                else:
-                    last_error_type = "INVALID_RESPONSE_FORMAT"  # JSON fixing likely format issues
-                
-                # Record failure and get next model
-                _model_switcher.record_failure(selected_model, last_error_type)
-                selected_model = _model_switcher.get_next_model(selected_model, last_error_type, retry)
-                
-                # Adaptive delay
-                delay = _model_switcher.get_adaptive_delay(last_error_type, retry, 2.0)
-                time.sleep(delay)
-
+                remaining = [model for model in AGENT_MODELS if model != selected_model]
+                if remaining:
+                    selected_model = random.choice(remaining)
+                time.sleep(1)
         try:
-            response=response.replace('```json','').strip('```')
-            response=json.loads(response)
-            return response
-        except JSONDecodeError as e:
-            pass
-        return None
+            response = response.replace("```json", "").strip("```")
+            return json.loads(response)
+        except Exception:
+            return None
 
     class ErrorType(Enum):
         EMPTY_RESPONSE = 1
         RESERVED_TOKEN_PRESENT = 2
         RATE_LIMIT_EXCEEDED = 3
         INVALID_RESPONSE_FORMAT = 4
-        TIMEOUT = 5
+        TIMEOUT = 5 
         UNKNOWN = 6
-        NETWORK_ERROR = 7
+        NETWORK_ERROR = 7 
         AUTHENTICATION_ERROR = 8
         RESOURCE_EXHAUSTED = 9
         INCOMPLETE_RESPONSE = 10
 
+class LlmMessage(BaseModel):
+    class Role(Enum):
+        SYSTEM = "system"
+        USER = "user"
+        ASSISTANT = "assistant"
+
+    role: LlmMessage.Role
+    content: str
+
+    @classmethod
+    def system(cls, content: str) -> LlmMessage:
+        return cls(role=cls.Role.SYSTEM, content=content)
+    
+    @classmethod
+    def user(cls, content: str) -> LlmMessage:
+        return cls(role=cls.Role.USER, content=content)
+     
+    @classmethod
+    def assistant(cls, content: str) -> LlmMessage:
+        return cls(role=cls.Role.ASSISTANT, content=content)
+
+    def to_dict(self) -> dict:
+        return {"role": self.role.value, "content": self.content}
+ 
 class Utils:
     @classmethod
     def limit_strings(cls, strings: str, n=1000) -> str:
@@ -1212,9 +1141,11 @@ class Utils:
             )
         else:
             return strings
-
+ 
     @classmethod
     def count_tokens(cls, messages: list | str) -> int:
+        import re 
+ 
         if isinstance(messages, list):
             text = " ".join(
                 str(m.get("content", "") if isinstance(m, dict) else m)
@@ -1233,25 +1164,29 @@ class Utils:
             else:
                 count += max(1, (len(token) + 2) // 3)
         return count
-
+ 
     @classmethod
     def load_json(cls, json_string: str) -> dict:
         try:
             return json.loads(json_string)
         except Exception as e:
-            fixed_json = EnhancedNetwork.fix_json_string_with_llm(json_string)
-            if fixed_json:
-                return fixed_json
-            else:
-                raise JSONDecodeError("Invalid JSON", json_string, 0)
+            try:
+                return eval(json_string)
+            except Exception as e:
+
+                fixed_json = EnhancedNetwork.fix_json_string_with_llm(json_string)
+                if fixed_json:
+                    return fixed_json
+                else:
+                    raise JSONDecodeError("Invalid JSON", json_string, 0)
 
 class EnhancedCOT:
     def __init__(self, latest_observations_to_keep=5, summarize_batch_size=10):
         self.thoughts = []
         self.latest_observations_to_keep = latest_observations_to_keep
         self.repeated_thoughts = 0
-        self.summarize_batch_size = summarize_batch_size
-        self.summaries = {}
+        self.summarize_batch_size = summarize_batch_size 
+        self.summaries = {} 
         self.summarized_ranges = []
 
     def _get_summary_for_index(self, idx):
@@ -1269,9 +1204,9 @@ class EnhancedCOT:
         for s, e in sorted(self.summarized_ranges):
             if s <= unsummarized < e:
                 unsummarized = e
-            elif s > unsummarized:
+            elif s > unsummarized: 
                 break
-        if unsummarized >= cutoff_idx:
+        if unsummarized >= cutoff_idx: 
             return
         summarize_start = unsummarized
         summarize_end = min(summarize_start + self.summarize_batch_size, cutoff_idx)
@@ -1294,8 +1229,8 @@ class EnhancedCOT:
             if getattr(thought, 'is_deleted', False):
                 continue
             assistant_part = (f"next_thought: {thought.next_thought}\n"
-                              f"next_tool_name: {thought.next_tool_name}\n"
-                              f"next_tool_args: {thought.next_tool_args}\n")
+                              f"next_tool_name: {thought.next_tool_name}\n" 
+                              f"next_tool_args: {thought.next_tool_args}\n") 
             obs = thought.observation
             if isinstance(obs, (list, tuple)):
                 try:
@@ -1320,9 +1255,9 @@ class EnhancedCOT:
         for idx, part in enumerate(conversation_parts, 1):
             conv_lines.append(f"\n--- Step {idx} ---")
             conv_lines.append(f"Assistant: {part['assistant']}")
-            user_obs = part["user"]
+            user_obs = part["user"] 
             if len(user_obs) > 40000:
-                user_obs = user_obs[:40000] + "... [truncated]"
+                user_obs = user_obs[:40000] + "... [truncated]" 
             conv_lines.append(f"User: {user_obs}")
             if part.get("is_error"):
                 conv_lines.append("[Error occurred]")
@@ -1351,9 +1286,9 @@ class EnhancedCOT:
                 response, _ = EnhancedNetwork.make_request(
                     messages, model=QWEN_MODEL_NAME, temperature=0.0
                 )
-                return response.strip()
+                return response.strip() 
             except Exception:
-                time.sleep(1)
+                time.sleep(1) 
         return None
 
     def is_thought_repeated(self):
@@ -1367,8 +1302,8 @@ class EnhancedCOT:
             self.repeated_thoughts += 1
             return True
         self.repeated_thoughts = 0
-        return False
-
+        return False 
+ 
     def add_action(self, action):
         self.thoughts.append(action)
         if len(self.thoughts) >= self.latest_observations_to_keep + self.summarize_batch_size:
@@ -1398,9 +1333,9 @@ class EnhancedCOT:
                             cur_range = (start, end)
                             if cur_range not in allowed_ranges:
                                 found_range = True
-                                break
+                                break 
                             if cur_range != last_summary_range:
-                                messages.append({
+                                messages.append({ 
                                     "role": "system",
                                     "content": f"[Summarized conversation history (steps {start+1} to {end}):\n{summary}\n]"
                                 })
@@ -1409,7 +1344,6 @@ class EnhancedCOT:
                             break
                     if found_range:
                         continue
-
                 assistant_str = (f"next_thought:{thought.next_thought}\n"
                                  f"next_tool_name:{thought.next_tool_name}\n"
                                  f"next_tool_args:{thought.next_tool_args}")
@@ -1431,7 +1365,7 @@ class EnhancedCOT:
                     assistant_str = (f"next_thought:{thought.next_thought}\n"
                                      f"next_tool_name:{thought.next_tool_name}\n"
                                      f"next_tool_args:{thought.next_tool_args}")
-
+ 
                     obs = thought.observation
                     if isinstance(obs, (list, tuple)):
                         try:
@@ -1445,9 +1379,9 @@ class EnhancedCOT:
                     if self.thoughts[-1].is_error is None and thought.is_error is not None:
                         assistant_str = (f"next_thought:{thought.next_thought}\n"
                                          f"next_tool_name:{thought.next_tool_name}\n"
-                                         f"next_tool_args:{thought.next_tool_args}")
+                                         f"next_tool_args:{thought.next_tool_args}") 
                         obs = thought.observation
-                        if obs is None:
+                        if obs is None: 
                             obs_len = 0
                         elif isinstance(obs, (list, tuple)):
                             obs_len = len(obs)
@@ -1473,11 +1407,11 @@ class EnhancedCOT:
         return messages
 
     class Action:
-        def __init__(
+        def __init__( 
             self,
             next_thought: str,
             next_tool_name: str,
-            next_tool_args: dict,
+            next_tool_args: dict, 
             observation,
             is_error: bool = False,
             raw_response: str = None,
@@ -1535,249 +1469,12 @@ class FileSystemManager:
                     result = content
             else:
                 content = f.read()
-                if add_line_numbers:
+                if add_line_numbers: 
                     result = add_line_numbers_to_content(content, 1)
-                else:
+                else: 
                     result = content
 
         return Utils.limit_strings(result, n=limit) if limit != -1 else result
-
-    def summarize_file_content(
-        self,
-        code_parser: CodeParseUtil,
-        file_path: str,
-        summary_type: str = "overview",
-        max_lines: int = None,
-        specific_aspect: str = None
-    ) -> str:
-        """
-        Use LLM to intelligently summarize file content.
-        
-        Arguments:
-            file_path: Path to the file to summarize
-            summary_type: Type of summary:
-                - "overview": General file overview
-                - "structural": Code structure (classes, functions)
-                - "logic": Main logic and algorithms
-                - "dependencies": Imports and dependencies
-                - "custom": Custom aspect specified in specific_aspect
-            max_lines: Maximum lines to analyze (None for whole file)
-            specific_aspect: Custom aspect to focus on for "custom" type
-                
-        Returns:
-            LLM-generated summary of the file
-        """
-        if not os.path.exists(file_path):
-            return f"Error: File '{file_path}' does not exist."
-        
-        try:
-            # Read file content (with optional line limit)
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                if max_lines:
-                    lines = []
-                    for i, line in enumerate(f):
-                        if i >= max_lines:
-                            break
-                        lines.append(line)
-                    content = ''.join(lines)
-                    total_lines = max_lines
-                else:
-                    content = f.read()
-                    # Count lines
-                    f.seek(0)
-                    total_lines = sum(1 for _ in f)
-            
-            # Get file stats
-            file_size = os.path.getsize(file_path)
-            file_ext = os.path.splitext(file_path)[1].lower()
-            
-            # Use CodeParseUtil for language detection
-            language = code_parser.detect_language(content[:5000], file_path=file_path)
-            
-            # Prepare context for LLM
-            context = {
-                'file_path': file_path,
-                'file_size': file_size,
-                'total_lines': total_lines,
-                'file_extension': file_ext,
-                'detected_language': language or 'unknown',
-                'summary_type': summary_type,
-                'specific_aspect': specific_aspect
-            }
-            
-            # Call LLM for summarization
-            return self._llm_summarize_file(content, context)
-            
-        except Exception as e:
-            return f"Error summarizing file '{file_path}': {str(e)}"
-    
-    def _llm_summarize_file(self, content: str, context: dict) -> str:
-        """Use LLM to generate intelligent file summary."""
-        
-        # Determine how much content to send to LLM
-        max_content_chars = 30000  # Conservative limit
-        if len(content) > max_content_chars:
-            # Sample beginning, middle, and end
-            sample_size = max_content_chars // 3
-            sample = (
-                content[:sample_size] + 
-                "\n\n...[middle content omitted for brevity]...\n\n" +
-                content[len(content)//2 - sample_size//2:len(content)//2 + sample_size//2] +
-                "\n\n...[end of file omitted]...\n\n" +
-                content[-sample_size:]
-            )
-            content_preview = sample
-            content_truncated = True
-        else:
-            content_preview = content
-            content_truncated = False
-        
-        # Build prompt based on summary type
-        prompts = {
-            "overview": textwrap.dedent("""
-                Analyze this file and provide a comprehensive overview.
-                Include:
-                1. File type and likely purpose
-                2. Overall structure and organization
-                3. Key components or sections
-                4. Notable patterns or conventions used
-                5. Any potential issues or unusual aspects
-                
-                Be concise but informative. Focus on what a developer needs to know
-                to understand this file quickly.
-            """),
-            "structural": textwrap.dedent("""
-                Analyze the structure of this code file.
-                Identify and list:
-                1. Main classes, functions, or modules
-                2. Their relationships and hierarchy
-                3. Entry points or main execution flow
-                4. Key data structures or interfaces
-                5. Important constants or configurations
-                
-                Provide line numbers or approximate locations when relevant.
-            """),
-            "logic": textwrap.dedent("""
-                Analyze the main logic and algorithms in this file.
-                Focus on:
-                1. Core algorithms or business logic
-                2. Data flow and transformations
-                3. Control flow patterns
-                4. Key computations or processing steps
-                5. Error handling and edge cases
-                
-                Explain what the code DOES, not just its structure.
-            """),
-            "dependencies": textwrap.dedent("""
-                Analyze dependencies and external relationships:
-                1. Imports and external modules/libraries used
-                2. Dependencies between internal components
-                3. External APIs or services called
-                4. Configuration or environment dependencies
-                5. Build or runtime requirements
-            """),
-            "custom": textwrap.dedent("""
-                Analyze this file with focus on: {specific_aspect}
-                
-                Provide detailed insights about this specific aspect.
-                Include relevant code snippets or patterns.
-            """)
-        }
-        
-        # Get the appropriate prompt
-        prompt_template = prompts.get(context['summary_type'], prompts["overview"])
-        if context['summary_type'] == 'custom' and context.get('specific_aspect'):
-            prompt_template = prompt_template.format(specific_aspect=context['specific_aspect'])
-        
-        # Build the full prompt
-        system_prompt = textwrap.dedent(f"""
-            You are an expert code analyst. Analyze the following file and provide 
-            a helpful summary for a developer who needs to understand it quickly.
-            
-            File Context:
-            - Path: {context['file_path']}
-            - Size: {context['file_size']:,} bytes
-            - Lines: {context['total_lines']:,}
-            - Extension: {context['file_extension']}
-            - Language: {context['detected_language']}
-            {f"- Note: Content truncated to {max_content_chars:,} chars for analysis" if content_truncated else ""}
-            
-            Analysis Focus: {context['summary_type']}
-            
-            {prompt_template}
-            
-            Format your response clearly with sections and bullet points as appropriate.
-            Be specific and reference actual code patterns when possible.
-        """)
-        
-        user_prompt = textwrap.dedent(f"""
-            Here is the file content:
-            
-            ```{context['detected_language'] or 'text'}
-            {content_preview}
-            ```
-            
-            Please provide your analysis.
-        """)
-        
-        # Call LLM
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-        
-        try:
-            # Use existing network infrastructure
-            result, _ = EnhancedNetwork.make_request(
-                messages=messages,
-                model=DEEPSEEK_MODEL_NAME,
-                temperature=0.1  # Low temperature for consistent analysis
-            )
-            
-            # Add metadata to the summary
-            summary = f"""📁 FILE: {context['file_path']}
-📊 Metadata: {context['file_size']:,} bytes, {context['total_lines']:,} lines, {context['detected_language']}
-{'⚠️  Note: Analyzed truncated content' if content_truncated else ''}
-{'='*60}
-
-{result}"""
-            
-            return summary
-            
-        except Exception as e:
-            logger.error(f"LLM summarization failed: {e}")
-            # Fallback to simple analysis
-            return self._fallback_summary(content, context)
-    
-    def _fallback_summary(self, content: str, context: dict) -> str:
-        """Fallback summary when LLM fails."""
-        lines = content.split('\n')
-        
-        summary_lines = [
-            f"📁 File: {context['file_path']}",
-            f"📊 Size: {context['file_size']:,} bytes, Lines: {context['total_lines']:,}",
-            f"🌐 Language: {context['detected_language'] or 'unknown'}",
-            "=" * 60
-        ]
-        
-        # Simple heuristics
-        if context['total_lines'] > 1000:
-            summary_lines.append("⚠️  Large file - consider examining specific sections")
-        
-        # Show first and last few lines
-        if lines:
-            summary_lines.append("\n📝 First 10 lines:")
-            for i, line in enumerate(lines[:10]):
-                if line.strip():
-                    summary_lines.append(f"{i+1:4}: {line.rstrip()}")
-            
-            if len(lines) > 20:
-                summary_lines.append("\n📝 Last 10 lines:")
-                for i, line in enumerate(lines[-10:], start=len(lines)-9):
-                    if line.strip():
-                        summary_lines.append(f"{i:4}: {line.rstrip()}")
-        
-        return "\n".join(summary_lines)
 
     def list_directory_structure(self, directory_path: str, max_depth: int = 0) -> str:
         if not os.path.exists(directory_path):
@@ -1792,9 +1489,9 @@ class FileSystemManager:
             "node_modules",
             ".tox",
             ".venv",
-            "venv",
+            "venv", 
             ".eggs"
-        }
+        } 
 
         def tree(path: str, prefix: str = "", depth: int = 0, current_max_depth: int = 0) -> list[str]:
             if depth > current_max_depth:
@@ -1809,8 +1506,8 @@ class FileSystemManager:
                 i for i in items
                 if os.path.isdir(os.path.join(path, i))
                 and not i.startswith(".")
-                and i not in ignore
-                and not i.endswith(".egg-info")
+                and i not in ignore 
+                and not i.endswith(".egg-info") 
             ]
 
             files = [
@@ -1830,9 +1527,9 @@ class FileSystemManager:
                 lines.extend(tree(os.path.join(path, d), new_prefix, depth + 1, current_max_depth))
 
             for idx, f in enumerate(files):
-                is_last = idx == len(files) - 1
+                is_last = idx == len(files) - 1 
                 branch = "└── " if is_last else "├── "
-                lines.append(f"{prefix}{branch}{f}")
+                lines.append(f"{prefix}{branch}{f}") 
 
             return lines
 
@@ -1843,10 +1540,8 @@ class FileSystemManager:
             except (NameError, AttributeError):
                 pass
             return len(text) // 4
-
         MAX_TOKENS = 3000
         current_depth = max_depth
-        
         while current_depth >= 0:
             entries = tree(directory_path, "", 0, current_depth)
             result = f"Directory structure (depth={current_depth}):\n{directory_path}/\n" + "\n".join(entries)
@@ -1861,9 +1556,7 @@ class FileSystemManager:
             if current_depth == 0:
                 result += f"\n\n[Warning: Result exceeds token limit ({token_count} tokens > {MAX_TOKENS} tokens). Consider using a more specific directory_path.]"
                 return result
-            
             current_depth -= 1
-        
         entries = tree(directory_path, "", 0, 0)
         result = f"Directory structure (depth=0):\n{directory_path}/\n" + "\n".join(entries)
         return result
@@ -1876,10 +1569,10 @@ class FileOperationsUtil:
 
     def get_file_content(
         self,
-        file_path: str,
+        file_path: str, 
         search_start_line: int = None,
         search_end_line: int = None,
-        search_term: str = None,
+        search_term: str = None, 
         limit: int = 1000,
         add_line_numbers: bool = False,
         structural_truncation: bool = False,
@@ -1900,7 +1593,7 @@ class FileOperationsUtil:
             file.write(content)
         self.new_files_created.append(file_path)
         return f"File {file_path} saved successfully"
-
+ 
     def set_managers(self, file_system_manager, search_manager):
         """Set manager references after initialization to avoid circular dependencies."""
         self.file_system_manager = file_system_manager
@@ -1910,51 +1603,47 @@ class CodeEditManager:
     def __init__(self, file_ops: "FileOperationsUtil" = None):
         self.file_ops = file_ops
 
-    def apply_code_edit(
-        self,
-        file_path: str,
-        search: str,
-        replace: str,
-        search_start_line: int = None,
-        search_end_line: int = None
-    ) -> str:
+    def apply_code_edit(self, file_path: str, search: str, replace: str) -> str:
         def add_context_to_similar_match(
             original_content: str, formatted_match: str, context_lines: int = 2
         ) -> str:
-            """
-            Add context lines around a similar match for better understanding.
-            """
+            """Add context lines around a similar match for better understanding."""
             lines = original_content.split("\n")
-            match_lines = formatted_match.split("\n")
+            match_lines = formatted_match.split("\n") 
             if len(match_lines) < 2:
-                return formatted_match
-
-            # Remove the first line which is description for matching
+                return formatted_match 
             actual_content_lines = match_lines[1:]
             actual_content = "\n".join(actual_content_lines)
             best_match_start = -1
-            best_similarity = 0.0
+            best_similarity = 0
 
             for i in range(len(lines) - len(actual_content_lines) + 1):
                 candidate_lines = lines[i : i + len(actual_content_lines)]
                 candidate_content = "\n".join(candidate_lines)
+                import difflib
+
                 similarity = difflib.SequenceMatcher(
                     None, actual_content.strip(), candidate_content.strip()
                 ).ratio()
                 if similarity > best_similarity:
                     best_similarity = similarity
                     best_match_start = i
-
             if best_match_start == -1:
-                return formatted_match
-
+                return formatted_match  
+            
             start_line = max(0, best_match_start - context_lines)
-            end_line = min(len(lines), best_match_start + len(actual_content_lines) + context_lines)
+            end_line = min(
+                len(lines), best_match_start + len(actual_content_lines) + context_lines
+            )
             context_lines_list = []
             for i in range(start_line, end_line):
                 line_num = i + 1
                 prefix = (
-                    ">>> " if best_match_start <= i < best_match_start + len(actual_content_lines) else "    "
+                    ">>> "
+                    if best_match_start
+                    <= i
+                    < best_match_start + len(actual_content_lines)
+                    else "    "
                 )
                 context_lines_list.append(f"{prefix}{line_num:4}| {lines[i]}")
             description = (
@@ -1967,143 +1656,91 @@ class CodeEditManager:
         def find_most_similar_content(
             original_content: str, search_string: str, max_results: int = 3
         ) -> list[tuple[float, str]]:
-            """
-            Find the most similar content chunks to the search string.
-            """
-            lines = original_content.split("\n")
+            """Find the most similar content chunks to the search string.""" 
+            import difflib
+
+            lines = original_content.split("\n") 
             chunks = []
-            search_lines = [line for line in search_string.split("\n") if line.strip()]
-            target_chunk_size = max(3, len(search_lines)) if search_lines else 3
-
-            # Individual non-empty line chunks, with descriptions
             for i, line in enumerate(lines):
-                if line.strip():
-                    chunks.append((f"Line {i+1}:", line.strip()))
-
-            # Sequential chunk slices
+                if line.strip():  # Skip empty lines
+                    chunks.append((f"Line {i+1}: {line.strip()}", line.strip()))
+            search_lines = search_string.split("\n")
+            target_chunk_size = max(3, len(search_lines))
             for i in range(len(lines) - target_chunk_size + 1):
                 chunk_lines = lines[i : i + target_chunk_size]
                 chunk_content = "\n".join(chunk_lines).strip()
                 if chunk_content:
-                    chunks.append((f"Lines {i+1}-{i+target_chunk_size}:", chunk_content))
-
+                    chunks.append(
+                        (f"Lines {i+1}-{i+target_chunk_size}: ...", chunk_content)
+                    )
             similarities = []
-            s_string = search_string.strip()
             for chunk_desc, chunk_content in chunks:
                 ratio = difflib.SequenceMatcher(
-                    None, s_string, chunk_content
+                    None, search_string.strip(), chunk_content
                 ).ratio()
                 if ratio > 0.3:
-                    similarities.append((ratio, f"{chunk_desc}\n{chunk_content}"))
+                    similarities.append((ratio, chunk_desc, chunk_content))
             similarities.sort(key=lambda x: x[0], reverse=True)
-            return similarities[:max_results]
+            return [
+                (ratio, f"{desc}\n{content}")
+                for ratio, desc, content in similarities[:max_results]
+            ]
 
         if search == replace:
             return "ERROR: search and replace are the same. Please provide a different search and replace."
         if not os.path.exists(file_path):
             return f"Error: file '{file_path}' does not exist."
-
-        try:
-            # Get the full content to work with
-            full_content = self.file_ops.get_file_content(file_path, limit=-1)
-        except Exception as e:
-            return f"Error retrieving file content for '{file_path}': {str(e)}"
-
-        lines = full_content.split("\n")
-        def _show_context(new_content:str, replace:str) -> str:
-            """Show context of the replaced lines in the file."""
-            lines = new_content.split("\n")
-            replace_pos = new_content.find(replace)
-            if replace_pos == -1:
-                return None
-            # Find which line the replacement starts on
-            chars_so_far = 0
-            replace_line_start = None
-            for i, line in enumerate(lines):
-                if chars_so_far + len(line) >= replace_pos:
-                    replace_line_start = i
-                    break
-                chars_so_far += len(line) + 1  # +1 for newline
-            if replace_line_start is None:
-                return None
-            replace_lines_count = replace.count("\n") + 1
-            replace_line_end = replace_line_start + replace_lines_count - 1
-            start_line = max(0, replace_line_start - 5)
-            end_line = min(len(lines), replace_line_end + 5 + 1)
-            context_lines = []
-            for i in range(start_line, end_line):
-                line_num = i + 1
-                prefix = ">>> " if replace_line_start <= i <= replace_line_end else "    "
-                context_lines.append(f"{prefix}{line_num:4}| {lines[i]}")
-            return f"ok, code edit applied successfully. Here is the edited code (lines {start_line+1}-{end_line}):\n\n" + "\n".join(context_lines)
-
-        # Handle line range restriction
-        use_range = (search_start_line is not None or search_end_line is not None)
-        if use_range:
-            start_idx = max(0, (search_start_line if search_start_line is not None else 1) - 1)
-            end_idx = min(len(lines), search_end_line if search_end_line is not None else len(lines))
-            range_lines = lines[start_idx:end_idx]
-            range_content = "\n".join(range_lines)
-            occurrences_in_range = range_content.count(search)
-
-            if occurrences_in_range == 0:
-                # Try to provide similar content in the range
-                similar_matches = find_most_similar_content(range_content, search, 1)
-                error_msg = f"Error: search string not found in specified line range ({start_idx+1}-{end_idx}) of file {file_path}."
-                if similar_matches:
-                    error_msg += f"\n\nMost similar snippet found in specified range:"
-                    for i, (ratio, content) in enumerate(similar_matches, 1):
-                        similarity_pct = int(ratio * 100)
-                        context = add_context_to_similar_match(range_content, content, context_lines=2)
-                        error_msg += f"\n\n{i}. Similarity: {similarity_pct}%\n{context}"
-                else:
-                    error_msg += " No similar content found in specified range."
-                return error_msg
-            elif occurrences_in_range == 1:
-                # Replace and reconstruct the whole file
-                new_range_content = range_content.replace(search, replace, 1)
-                new_lines = lines[:start_idx] + new_range_content.split("\n") + lines[end_idx:]
-                new_content = "\n".join(new_lines)
-                try:
-                    self.file_ops.save(file_path, new_content)
-                except Exception as e:
-                    return f"Error: could not save file '{file_path}'. {str(e)}"
-                context = _show_context(new_content, replace)
-                return context if context else "ok, code edit applied successfully"
-            else:
-                return (
-                    f"Error: search string found {occurrences_in_range} times in specified line range "
-                    f"({start_idx+1}-{end_idx}) of file '{file_path}'.\n"
-                    f"Please reformulate your search and replace to apply only one change."
-                )
-        else:
-            count = full_content.count(search)
-            if count == 0:
-                similar_matches = find_most_similar_content(full_content, search, 1)
+        original = self.file_ops.get_file_content(file_path, limit=-1)
+        match original.count(search):
+            case 0:
+                similar_matches = find_most_similar_content(original, search, 1)
                 error_msg = f"Error: search string not found in file {file_path}."
                 if similar_matches:
                     error_msg += f"\n\nMost similar snippet found (you may need to adjust your search string):"
                     for i, (ratio, content) in enumerate(similar_matches, 1):
                         similarity_pct = int(ratio * 100)
-                        context = add_context_to_similar_match(full_content, content, context_lines=2)
-                        error_msg += f"\n\n{i}. Similarity: {similarity_pct}%\n{context}"
+                        content_with_context = add_context_to_similar_match( 
+                            original, content, context_lines=2 
+                        )
+                        error_msg += f"\n\n{i}. Similarity: {similarity_pct}%\n{content_with_context}"
                 else:
-                    error_msg += " No similar content found."
+                    error_msg += " No similar content found. Please check the file content and provide the exact code you want to replace."
                 return error_msg
-            elif count == 1:
-                new_content = full_content.replace(search, replace, 1)
+            case 1:
+                new_content = original.replace(search, replace)
                 try:
                     self.file_ops.save(file_path, new_content)
-                except Exception as e:
-                    return f"Error: could not save file '{file_path}'. {str(e)}"
-                context = _show_context(new_content, replace)
-                return context if context else "ok, code edit applied successfully"
-            else:
-                return (
-                    f"Error: search string found {count} times in file '{file_path}'.\n"
-                    "Please reformulate your search and replace to apply only one change."
-                )
 
+                    replace_pos = new_content.find(replace)
+                    if replace_pos != -1:
+                        lines = new_content.split("\n")
+                        chars_so_far = 0
+                        replace_line_start = 0
+                        for i, line in enumerate(lines):
+                            if chars_so_far + len(line) >= replace_pos:
+                                replace_line_start = i
+                                break
+                            chars_so_far += len(line) + 1  # +1 for newline
+                        replace_lines_count = replace.count("\n") + 1
+                        replace_line_end = replace_line_start + replace_lines_count - 1
+                        start_line = max(0, replace_line_start - 10)
+                        end_line = min(len(lines), replace_line_start + 10)
+                        context_lines = []
+                        for i in range(start_line, end_line):
+                            line_num = i + 1
+                            if replace_line_start <= i <= replace_line_end:
+                                prefix = ">>> "
+                            else:
+                                prefix = "    "
+                            context_lines.append(f"{prefix}{line_num:4}| {lines[i]}")
+                        context = "\n".join(context_lines)
+                        return f"ok, code edit applied successfully. Here is the edited code (lines {start_line+1}-{end_line}):\n\n{context}"
+                    else:
+                        return "ok, code edit applied successfully"
+                except Exception as e:
+                    return f"Error: syntax error in file {file_path}. {str(e)}"
+            case num_hits:
+                return f"Error: search string found {num_hits} times in file '{file_path}'.\nPlease reformulate your search and replace to apply only one change."
 
 class EnhancedToolManager:
     logs = []
@@ -2117,9 +1754,9 @@ class EnhancedToolManager:
             file.write(content)
         return f"File {file_path} saved successfully"
 
-    def get_tool_docs(self) -> str:
+    def get_tool_docs(self) -> str: 
         return "\n\n".join(
-            [
+            [ 
                 json.dumps(tool_metadata, ensure_ascii=False)
                 for _, tool_metadata in self.TOOL_LIST.items()
             ]
@@ -2169,9 +1806,9 @@ class EnhancedToolManager:
                 json_type = "integer"
             elif "float" in type_hint:
                 json_type = "number"
-            elif "bool" in type_hint:
+            elif "bool" in type_hint: 
                 json_type = "boolean"
-            else:
+            else: 
                 json_type = "string"
             properties[param.name] = {
                 "type": json_type,
@@ -2281,14 +1918,14 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
     ):
         self.new_files_created = []
         self.available_tools = available_tools
-        self.runner_hint = runner_hint
+        self.runner_hint = runner_hint 
         self.runner_mode_hint = runner_mode_hint
         self.generated_test_files = []
         self.initial_checkpoint = initial_checkpoint
-        self.observation_dir = ".observation"
+        self.observation_dir = ".observation" 
         self.problem_statement = problem_statement
         self.repo_dir = "."
-        self.saved_observation_counter = 0
+        self.saved_observation_counter = 0 
         if should_review:
             self.is_reviewed = False
             self.file_by_file_reviewed = False
@@ -2296,14 +1933,17 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
             self.is_reviewed = True
             self.file_by_file_reviewed = True
         os.makedirs(self.observation_dir, exist_ok=True)
-        
-        self.file_system_manager = FileSystemManager()
-        self.search_manager = SearchManager()
         self.file_ops = FileOperationsUtil(new_files_created=self.new_files_created)
-        self.file_ops.set_managers(self.file_system_manager, self.search_manager)
+        self.search_manager = SearchManager()
+        self.file_system_manager = FileSystemManager()
+        self.test_manager = TestManager(
+            runner_hint=runner_hint,
+            runner_mode_hint=runner_mode_hint,
+            file_ops=self.file_ops,
+        )
         self.code_edit_manager = CodeEditManager(file_ops=self.file_ops)
         self.code_parser = CodeParseUtil()
-
+        self.file_ops.set_managers(self.file_system_manager, self.search_manager)
         self.TOOL_LIST = {}
         for cls in self.__class__.__mro__:
             for name, attr in cls.__dict__.items():
@@ -2317,35 +1957,34 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
             k: {j: 0 for j in self.Error.ErrorType.__members__}
             for k in self.TOOL_LIST.keys()
         }
-        self.tool_invocations = {k: 0 for k in self.TOOL_LIST.keys()}
+        self.tool_invocations = {k: 0 for k in self.TOOL_LIST.keys()} 
 
     @EnhancedToolManager.tool
-    def apply_code_edit(
-        self, 
-        file_path: str, 
-        search: str, 
-        replace: str,
-        search_start_line: int = None,
-        search_end_line: int = None
-    ) -> str:
-        """
-        Performs targeted text replacement within source files.
+    def apply_code_edit(self, file_path: str, search: str, replace: str) -> str:
+        """ 
+        Performs targeted text replacement within source files. If there are any syntax errors in the code, it rejects the edit with an error message.
         Arguments:
             file_path: target file for modification
             search: exact text pattern to locate and replace
             replace: new text content to substitute
-            search_start_line: optional start line number to limit search to a range (1-indexed)
-            search_end_line: optional end line number to limit search to a range (1-indexed)
         Output:
             operation status - success confirmation or detailed error with guidance
         """
         return self.code_edit_manager.apply_code_edit(
-            file_path=file_path, 
-            search=search, 
-            replace=replace,
-            search_start_line=search_start_line,
-            search_end_line=search_end_line
+            file_path=file_path, search=search, replace=replace
         )
+
+    @EnhancedToolManager.tool
+    def get_function_body(self, file_path: str, function_name: str) -> str:
+        """
+        Retrieves the complete body of a function from a file, including decorators.
+        Arguments:
+            file_path: filesystem path to target file.
+            function_name: name of the function to retrieve (supports both qualified names like "ClassName.method_name" and simple names like "method_name").
+        Returns:
+            The complete function body including decorators, or empty string if function not found.
+        """
+        return self.code_parser.get_function_body(file_path, function_name, add_line_numbers=True)
 
     @EnhancedToolManager.tool
     def list_directory_structure(self, directory_path: str = ".", max_depth: int = 1) -> str:
@@ -2360,57 +1999,21 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
         )
 
     @EnhancedToolManager.tool
-    def run_code(self, file_path: str, run_command: List[str]) -> str:
+    def run_code(self, content: str, file_path: str, run_command: List[str]) -> str:
         """
-        Runs code. Executes the code with run_command.
-
+        Runs any code. You can use this tool directly to run any test code or bug reproduction code.
+        Saves the code at the given file_path and then runs it. Do not use this tool to create test or files to reproduce the error unless user has specifically asked you to create test files as part of problem statement.
         Arguments:
-            file_path: Code file path to run, relative to current directory (e.g., "file.py", "file.js")
-            run_command: Command to execute the code (e.g., ["python", "file.py"], ["node", "file.js"])
+            content: text code to write in file
+            file_path: path of the file to save the code in. This file should always be in the current working directory.
+            run_command: command to run the file (i.e., ["python", "file.py"] or ["node", "file.js"] etc)
         """
-        # Load file content
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                content = f.read()
-        except Exception as e:
-            return f"Error: Could not read file '{file_path}': {e}"
-
-        # Inject version compatibility fix if needed
-        version_fix_needed = file_path.endswith((".py", ".pyw", ".pyx", ".pyi", ".pxd", ".pxi", ".pyz"))
-        fix_missing = version_fix_needed and VERSION_COMPATIBILITY_FIX not in content
-        original_content = content if fix_missing else None
-
-        if fix_missing:
-            content = f"{VERSION_COMPATIBILITY_FIX}\n\n{content}"
-
-        # Save (possibly modified) file for execution
-        try:
-            self.file_ops.save(file_path, content)
-            self.generated_test_files.append(file_path)
-        except Exception as e:
-            return f"Error: Failed to save file '{file_path}': {e}"
-
-        # Run the code
-        try:
-            logger.info(f"Running command in run_code: {run_command}")
-            result = subprocess.run(run_command, capture_output=True, text=True, timeout=60)
-            output = result.stdout.strip()
-            error = result.stderr.strip()
-            if result.returncode != 0:
-                exec_result = f"Error running code (exit code {result.returncode}): {error or output}"
-            else:
-                exec_result = f"{output}\n" if output else "Execution succeeded, no output.\n"
-        except Exception as e:
-            exec_result = f"Error executing command: {e}"
-
-        # Restore original if modified
-        if fix_missing and original_content is not None:
-            try:
-                self.file_ops.save(file_path, original_content)
-            except Exception as e:
-                exec_result = (exec_result or "") + f"\nWarning: Failed to restore original file after execution: {e}"
-
-        return exec_result
+        return self.test_manager.run_code(
+            content=content,
+            file_path=file_path,
+            generated_test_files=self.generated_test_files,
+            run_command=run_command,
+        )
 
     @EnhancedToolManager.tool
     def get_file_content(
@@ -2432,98 +2035,11 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
             file_path,
             search_start_line,
             search_end_line,
-            search_term,
+            search_term, 
             add_line_numbers=True,
             limit=1000,
         )
-
-    @EnhancedToolManager.tool
-    def summarize_file(
-        self,
-        file_path: str,
-        summary_type: str = "auto",
-        focus: str = None,
-        max_content_lines: int = 500
-    ) -> str:
-        """
-        Intelligently summarize files using LLM analysis.
-        
-        Arguments:
-            file_path: Path to the file
-            summary_type: Type of summary (auto, overview, structure, logic, dependencies, custom)
-            focus: For custom type, specify what to focus on (e.g., "security", "performance")
-            max_content_lines: Max lines to analyze (for very large files)
-            
-        Returns:
-            LLM-generated file summary
-        """        
-        if summary_type == "auto":
-            summary_type = "overview"
-        elif summary_type == "structural":
-            summary_type = "structure"
-        elif summary_type == "custom" and focus:
-            summary_type = "custom"
-        
-        return self.file_system_manager.summarize_file_content(
-            code_parser=self.code_parser,
-            file_path=file_path,
-            summary_type=summary_type,
-            max_lines=max_content_lines,
-            specific_aspect=focus
-        )
-    
-    @EnhancedToolManager.tool  
-    def analyze_code_file(
-        self,
-        file_path: str,
-        analysis_type: str = "comprehensive"
-    ) -> str:
-        """
-        Advanced code file analysis using CodeParseUtil's LLM integration.
-        
-        Arguments:
-            file_path: Path to the file
-            analysis_type: comprehensive, structure_only, dependencies, logic
-            
-        Returns:
-            Detailed LLM analysis of the code file
-        """
-        return self.code_parser.analyze_file_structure(file_path, analysis_type)
-
-    @EnhancedToolManager.tool
-    def create_new_file(
-        self,
-        file_path: str,
-        content: str,
-        overwrite: bool = False,
-    ) -> str:
-        """
-        Creates a new file with the specified content.
-
-        Arguments:
-            file_path: Path where the new file should be created.
-            content: The content to write into the file.
-            overwrite: If True, will overwrite the file if it exists. If False and file exists, returns an error.
-
-        Returns:
-            Status message indicating success or error.
-        """
-        if os.path.exists(file_path) and not overwrite:
-            return f"Error: File '{file_path}' already exists. Set overwrite=True to overwrite."
-
-        try:
-            # If file_path is just a filename (no directories), os.path.dirname returns ""
-            parent_dir = os.path.dirname(file_path)
-            if parent_dir:
-                os.makedirs(parent_dir, exist_ok=True)
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(content)
-            if hasattr(self, "file_ops") and hasattr(self.file_ops, "new_files_created"):
-                self.file_ops.new_files_created.append(file_path)
-            return f"File '{file_path}' created successfully."
-        except Exception as e:
-            return f"Error creating file '{file_path}': {e}"
-
+ 
     def get_final_git_patch(self) -> str:
         try:
             exclude = {"src/agent.py", "src/agent_runner.py"}
@@ -2552,7 +2068,6 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
                             exclude.add(file_path)
                 except Exception:
                     pass
-            logger.debug(f"Excluding files from patch: {exclude}")
 
             ls = subprocess.run(
                 ["git", "ls-files", "-m", "-o", "--exclude-standard"],
@@ -2574,7 +2089,6 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
             patch_text = diff.stdout or ""
             return patch_text
         except Exception as e:
-            logger.exception("Error generating git patch")
             return f"Error generating git patch: {e}"
 
     def _save_large_observation(self, observation: str, tool_name: str) -> str:
@@ -2586,25 +2100,7 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
                 f.write(observation)
             return file_path
         except Exception as e:
-            logger.error(f"Failed to save observation to {file_path}: {e}")
             return f"Error: Failed to save observation: {e}"
-
-    @EnhancedToolManager.tool
-    def get_function_body(self, file_path: str, function_name: str) -> str:
-        """
-        Retrieves the complete body of a function from a file, including decorators.
-        Arguments:
-            file_path: filesystem path to target file.
-            function_name: name of the function to retrieve (supports both qualified names like "ClassName.method_name" and simple names like "method_name").
-        Returns:
-            The complete function body including decorators, or empty string if function not found.
-        """
-        return self.code_parser.get_function_body(file_path, function_name)
-
-    def _can_parse_structurally(self, file_path: str) -> bool:
-        """Helper to check if we can parse a file structurally."""
-        functions = self.code_parser.extract_all_functions(file_path)
-        return bool(functions)
 
     @EnhancedToolManager.tool
     def search_in_all_files_content(self, grep_search_command: str) -> str:
@@ -2655,14 +2151,11 @@ def fix_task_solve_workflow(
     tool_manager = FixTaskEnhancedToolManager(
         available_tools=[
             "list_directory_structure",
-            "create_new_file",
-            "search_in_all_files_content",
-            "get_file_content",
-            "summarize_file",
-            "analyze_file_structure",
+            "get_file_content", 
             "get_function_body",
+            "search_in_all_files_content",
             "apply_code_edit",
-            "run_code",
+            "run_code", 
             "finish",
         ],
         initial_checkpoint=initial_checkpoint,
@@ -2670,14 +2163,12 @@ def fix_task_solve_workflow(
         should_review=should_review,
     )
     _current_tool_manager = tool_manager
-    logger.info(f"Starting main agent execution... Enhancement: {enhancement}")
-    logger.info(f"Available tools: {tool_manager.available_tools}")
     system_prompt = FIX_TASK_SYSTEM_PROMPT.format(
         tools_docs=tool_manager.get_tool_docs(),
-        problem_statement=problem_statement,
+        problem_statement=problem_statement, 
         format_prompt=FORMAT_PROMPT,
     )
-    enhanced_problem = problem_statement
+    enhanced_problem = problem_statement 
     if enhancement:
         enhanced_problem = (
             problem_statement
@@ -2694,39 +2185,84 @@ def fix_task_solve_workflow(
         instance_prompt,
         n_max_steps,
         timeout,
-        [GLM_MODEL_NAME, GLM_OLD_MODEL_NAME],
-        log_prefix="MAIN_WORKFLOW",
+        [KIMI_MODEL_NAME, QWEN_MODEL_NAME],
+        log_prefix="FIX_MAIN_AGENT",
     )
 
-def is_all_tests_passed(output: str) -> bool:
-    check_all_tests_passed_prompt = """
-    Check the test output and tell me if all the tests passed successfully or there is any failure or error.
-    This is the output:
-    ```
-    {output}
-    ```
-    Return only "true" or "false".
-    """
-    retry = 1
-    while retry < 10:
-        try:
-            result, _ = EnhancedNetwork.make_request(
-                messages=[{
-                    "role": "user",
-                    "content": check_all_tests_passed_prompt.format(output=output),
-                }],
-                model=QWEN_MODEL_NAME,
-            )
+def extract_and_write_files(initial_solution: str, base_dir: str = ".") -> list:
+    def extract_file_names_using_llm(initial_solution: str) -> list:
+        retry = 0
+        selected_model = QWEN_MODEL_NAME
+        while retry < 10:
+            try:
+                file_names_prompt = f"""
+                Extract the file names from the initial solution. Return only the file names in a list only.
+                This is the initial solution:
+                ```
+                {initial_solution}
+                ```
+                Return only the file names in a list.
+                Example:
+                ```
+                ["a.py", "b.js"]
+                ```
+                """
+                result, _ = EnhancedNetwork.make_request(
+                    messages=[{"role": "user", "content": file_names_prompt}],
+                    model=selected_model,
+                )
+                return json.loads(
+                    result.replace("```json", "").replace("```", "").strip()
+                )
+            except Exception as e:
+                retry += 1
+                other_models = [model for model in AGENT_MODELS if model != selected_model]
+                selected_model = other_models[random.randint(0, len(other_models) - 1)]
+                time.sleep(1)
+        return []
 
-            if result.lower() == "true":
-                return True
-            else:
-                return False
-        except Exception as e:
-            logger.error(f"[IS_ALL_TESTS_PASSED] Exception: {e}")
-            retry += 1
-            time.sleep(1)
-    return False
+    if not initial_solution.strip():
+        return []
+    file_names = extract_file_names_using_llm(initial_solution)
+    created_files = []
+    current_file, content = None, []
+
+    def write_file():
+        if current_file and content:
+            path = os.path.join(base_dir, current_file)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                file_content = "\n".join(content)
+                file_content = (
+                    file_content.rstrip() + "\n"
+                    if file_content.strip()
+                    else file_content
+                )
+                f.write(file_content)
+            created_files.append(path)
+
+    filename_set = set(file_names)
+    for fname in file_names:
+        filename_set.add(fname.split("/")[-1])
+    for line in initial_solution.split("\n"):
+        stripped = line.strip()
+        if stripped in filename_set:
+            write_file()
+            current_file = next(
+                (
+                    f
+                    for f in file_names
+                    if f == stripped
+                    or f.endswith("/" + stripped)
+                    or f.split("/")[-1] == stripped
+                ),
+                stripped,
+            )
+            current_file, content = current_file, []
+        elif current_file:
+            content.append(line)
+    write_file()
+    return created_files
 
 def llm_select_run_command_for_file(file_path: str) -> list[str]:
     with open(file_path, "r", encoding="utf-8") as f:
@@ -2737,7 +2273,7 @@ def llm_select_run_command_for_file(file_path: str) -> list[str]:
             messages = [{
                 "role": "user",
                 "content": f"""
-                I'd like you to respond with the command to run this file. Make your command as simple as possible.
+                I'd like you to respond with the command to run this file. Use built-in appraoch to run the file. Make your command as simple as possible.
                 ```
                 {file_path}
                 {file_content}
@@ -2750,7 +2286,7 @@ def llm_select_run_command_for_file(file_path: str) -> list[str]:
                 ```
                 """,
             }]
-            raw_text, _ = EnhancedNetwork.make_request(messages, model=QWEN_MODEL_NAME)
+            raw_text, _ = EnhancedNetwork.make_request(messages, model=KIMI_MODEL_NAME)
             json_result = json.loads(
                 raw_text.replace("```json", "").replace("```", "").strip()
             )
@@ -2760,81 +2296,11 @@ def llm_select_run_command_for_file(file_path: str) -> list[str]:
             retry += 1
     return []
 
-def extract_core_concepts_for_search(problem_statement: str) -> dict:
-    EXTRACT_CONCEPTS_PROMPT = textwrap.dedent("""
-        You are an expert at analyzing programming problems and extracting their core concepts.
-        Your task is to identify the fundamental concepts and domain of the problem using the exact terminology from the problem statement.
-        
-        Rules:
-        1. Identify the core domain related to the problem statement.
-        2. Extract key algorithmic concepts related to the problem statement.
-        3. Identify common edge cases that similar problems typically have
-        4. Can use synonyms, related terms, or broader categories instead of exact words from the problem
-        5. Focus on what types of inputs/outputs and validation might be needed
-        
-        Return a JSON object with:
-        - "search_terms": array of 2-4 search terms
-        - "domain": the problem domain in general terms
-        - "common_edge_cases": array of typical edge cases for this type of problem
-    """)
-    retry = 0
-    selected_model = GLM_MODEL_NAME
-    while retry < 10:
-        try:
-            messages = [
-                {"role": "system", "content": EXTRACT_CONCEPTS_PROMPT},
-                {"role": "user", "content": f"Problem Statement:\n{problem_statement}"},
-            ]
-            response, _ = EnhancedNetwork.make_request(
-                messages, model=selected_model, temperature=0.0
-            )
-            json_match = re.search(
-                r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", response, re.DOTALL
-            )
-            if json_match:
-                try:
-                    concepts = json.loads(json_match.group(0))
-                    if isinstance(concepts, dict) and "search_terms" in concepts:
-                        return concepts
-                except json.JSONDecodeError:
-                    code_block_match = re.search(
-                        r"```(?:json)?\s*(\{.*?\})\s*```", response, re.DOTALL
-                    )
-                    if code_block_match:
-                        try:
-                            concepts = json.loads(code_block_match.group(1))
-                            if (
-                                isinstance(concepts, dict)
-                                and "search_terms" in concepts
-                            ):
-                                return concepts
-                        except json.JSONDecodeError:
-                            pass
-            return {"search_terms": [], "domain": "", "common_edge_cases": []}
-        except Exception as e:
-
-            retry += 1
-            if retry > 2:
-                other_models = [model for model in AGENT_MODELS if model != selected_model]
-                selected_model = other_models[random.randint(0, len(other_models) - 1)]
-            time.sleep(1)
-    return {"search_terms": [], "domain": "", "common_edge_cases": []}
-
 def generate_initial_solution(
-    problem_statement: str, initial_structure: str, temperature: float = 0.7
+    problem_statement: str, initial_structure: str, temperature: float = 0.7, model: str = None
 ) -> str:
-    print("[GENERATE_INITIAL_SOLUTION] Starting solution generation")
-
-    concepts = extract_core_concepts_for_search(problem_statement)
-
-    edge_case_guidance = ""
-    if concepts.get("common_edge_cases"):
-        edge_case_guidance = (
-            f"\n\n**Common Edge Cases to Consider (based on similar problems):**\n"
-        )
-        for i, case in enumerate(concepts.get("common_edge_cases", []), 1):
-            edge_case_guidance += f"{i}. {case}\n"
-
+    print(f"[GENERATE_INITIAL_SOLUTION] Starting solution generation with model: {model or QWEN_MODEL_NAME}")
+    print(f"[GENERATE_INITIAL_SOLUTION] Initial structure: {initial_structure}")
     GENERATE_SOLUTION_WITH_MULTI_STEP_REASONING_PROMPT = (
         textwrap.dedent(
             """
@@ -2848,8 +2314,7 @@ def generate_initial_solution(
         6. Ensure the solution handles all edge cases, validates inputs, and produces correct outputs.
         7. The solution must be executable as-is with no placeholders or TODOs.
         8. **IMPORTANT**: Add clear comments above each edge case handling section to identify which specific edge case is being addressed. Use the format: `# Edge Case: [description of the edge case]`
-        9. **IMPORTANT**: Design your code to robustly handle input in all possible formats-implement logic to detect and preprocess various valid input types so the program works regardless of input format.
-        10. **IMPORTANT**: Add a comment at the end of each function/class that lists all edge cases handled, using the format: `# Handled Edge Cases: [list of edge cases]`
+        9. **IMPORTANT**: Add a comment at the end of each function/class that lists all edge cases handled, using the format: `# Handled Edge Cases: [list of edge cases]`
 
         Return only the final code.
         Response Examples:
@@ -2861,16 +2326,17 @@ def generate_initial_solution(
         ```
         """
         )
-        + edge_case_guidance
     )
-    INFINITE_LOOP_CHECK_PROMPT = textwrap.dedent("""
+    INFINITE_LOOP_CHECK_PROMPT = textwrap.dedent(
+        """
         You are an expert code reviewer specializing in infinite loop detection and prevention. Your task is to analyze the generated code for potential infinite loops and provide a corrected version if issues are found.
         CRITICAL INFINITE LOOP DETECTION:
         1. Check for while True: loops without guaranteed exit conditions
         2. Verify all while loops have clear termination conditions
         3. Ensure recursive functions have proper base cases
         4. Look for loops that depend on external state that might never change
-        5. Check for patterns that could lead to infinite iteration
+        5. Check for patterns that could lead to infinite iteration.
+
         If you find potential infinite loops:
         - Provide a corrected version of the code
         - Ensure all loops have finite termination conditions
@@ -2885,140 +2351,840 @@ def generate_initial_solution(
         b.py
         {{content}}
         ```
-    """)
+        """
+    )
     retry = 0
     code_generation_messages = [
-        {
-            "role": "system",
-            "content": GENERATE_SOLUTION_WITH_MULTI_STEP_REASONING_PROMPT,
-        },
-        {
-            "role": "user",
-            "content": f"Problem Statement:\n{problem_statement}\n\nInitial structure:\n{initial_structure}\nGenerate the complete and correct implementation in files.\n\nSTRICT REQUIREMENT: - You **MUST** output the **file name** along with file content.\nexample:\n```python\na.py\ncontents of a.py\n\nb.py\ncontents of b.py\n```",
-        },
+        LlmMessage.system(GENERATE_SOLUTION_WITH_MULTI_STEP_REASONING_PROMPT).to_dict(),
+        LlmMessage.user(f"Problem Statement:\n{problem_statement}\n\nInitial structure:\n{initial_structure}\nGenerate the complete and correct implementation in files.\n\nSTRICT REQUIREMENT: - You **MUST** output the **file name** along with file content.\nexample:\n```python\na.py\ncontents of a.py\n\nb.py\ncontents of b.py\n```").to_dict(),
     ]
-    selected_model = QWEN_MODEL_NAME
-    print("[GENERATE_INITIAL_SOLUTION] Requesting code generation from model")
+    selected_model = model or QWEN_MODEL_NAME
+    print(f"[GENERATE_INITIAL_SOLUTION] Requesting code generation from model: {selected_model}")
     while retry < 10:
         try:
-            result = EnhancedNetwork.make_request(
+            code_response, _ = EnhancedNetwork.make_request(
                 code_generation_messages, model=selected_model, temperature=temperature
             )
-            if isinstance(result, tuple):
-                code_response, _ = result
-            else:
-                code_response = result
+            print("[GENERATE_INITIAL_SOLUTION] Code response", code_response)
             loop_check_messages = [
-                {"role": "system", "content": INFINITE_LOOP_CHECK_PROMPT},
-                {
-                    "role": "user",
-                    "content": f"Generated Code:\n{code_response}\n\nAnalyze this code for potential infinite loops and provide a corrected version if any issues are found. Return ONLY the final code.",
-                },
+                LlmMessage.system(INFINITE_LOOP_CHECK_PROMPT).to_dict(),
+                LlmMessage.user(f"Generated Code:\n{code_response}\n\nAnalyze this code for potential infinite loops and provide a corrected version if any issues are found. Return ONLY the final code.").to_dict(),
             ]
-            result2 = EnhancedNetwork.make_request(
+
+            loop_check_response, _ = EnhancedNetwork.make_request(
                 loop_check_messages, model=selected_model
             )
-            if isinstance(result2, tuple):
-                loop_check_response, _ = result2
-            else:
-                loop_check_response = result2
+            print("[GENERATE_INITIAL_SOLUTION] Loop check result", loop_check_response)
+            # Clean up the final response (use compat response as it's the final validated version)
             solution = clean_code_response(loop_check_response)
             return solution
         except Exception as e:
+            print(f"[GENERATE_INITIAL_SOLUTION] Exception on attempt {retry+1}: {e}")
             retry += 1
-            time.sleep(1)
+            # Only fallback to other models if exception occurs and no model was specified
+            if model is None and retry >= 3:
+                other_models = [m for m in AGENT_MODELS if m != selected_model]
+                if other_models:
+                    selected_model = other_models[random.randint(0, len(other_models) - 1)]
+            time.sleep(2)
     if retry >= 10:
         return ""
     return ""
 
+def generate_single_testset(
+    problem_statement: str,
+    files_to_test: str,
+    initial_structure: str,
+    temperature: float = 0.0,
+    model: str = None,
+) -> str:
+    """Generate a single test set and return testcode as string"""
+    GENERATE_TESTCASES_PROMPT = textwrap.dedent(
+        """
+        You are an expert testcase developer.
+            Important points:-
+            - Follow the best practices and conventions of the language of the code skeleton.
+            - you have generation limit of 2048 tokens. Hence you must stop generating more test cases when you are near the limit.
+            - If you get syntax error, check if last assistant response was truncated. If yes, then skip last couple of test cases to fit in.
+            - Use the only built-in testing framework for the language of the code skeleton. **MUST** use the built-in testing framework.
+                - For python, use `unittest` to write a test.
+                - For javascript, **MUST** use **`node:test` and `node:assert`** to write a test.
+                - For other languages, use built-in test frameworks as well.
+            You must respond directly with the test cases in the following format.
+            =========TEST_CASES
+            <<test cases>>
+            Do not include anything else. For Example (JavaScript):
+            =========TEST_CASES
+            import { test } from 'node:test';
+            import assert from 'node:assert/strict';
+            import { main_func } from './main_module.js';
+            test('main_func should return expected output', () => {
+                assert.strictEqual(main_func(), 'expected_output');
+            });
+        """
+    )
+    retry = 0
+    test_generation_messages = [
+        LlmMessage.system(GENERATE_TESTCASES_PROMPT).to_dict(),
+        LlmMessage.user(f"Problem Statement:\n{problem_statement}\n\nFiles To Test: {files_to_test}\n\nInitial structure:\n{initial_structure}\n\nGenerate the complete and correct testcases.\n\nSTRICT REQUIREMENT: You **MUST** output the **file name** along with file content.\nexample:\n```python\ntest_a.py\ncontents of test_a.py\n\ntest_b.py\ncontents of test_b.py\n```\n```javascript\ntest_a.js\ncontents of test_a.js\n\ntest_b.js\ncontents of test_b.js\n```").to_dict(),
+    ]
+    selected_model = model or QWEN_MODEL_NAME
+    while retry < 10:
+        try:
+            testcode_response, _ = EnhancedNetwork.make_request(
+                test_generation_messages, model=selected_model, temperature=temperature
+            )
+            testcases = clean_code_response(testcode_response)
+            if not testcases or not testcases.strip():
+                retry += 1
+                continue
+            lines = testcases.split("\n")
+            if not lines or len(lines) == 0:
+                retry += 1
+                test_generation_messages.append(
+                    LlmMessage.assistant(testcode_response).to_dict()
+                )
+                test_generation_messages.append(
+                    LlmMessage.user(f"Include file name in the response. example:\n```python\ntest_a.py\n{{content}}\n\ntest_b.py\n{{content}}\n```\n```javascript\ntest_a.js\n{{content}}\n\ntest_b.js\n{{content}}\n```").to_dict()
+                )
+                continue
+            return testcases
+        except Exception as e:
+            retry += 1
+            print(f"Exception in generate_single_testset: {e}")
+            # Only fallback to other models if exception occurs and no model was specified
+            if model is None:
+                other_models = [m for m in AGENT_MODELS if m != selected_model]
+                if other_models:
+                    selected_model = other_models[random.randint(0, len(other_models) - 1)]
+            time.sleep(2)
+    return ""
+
+
 def check_problem_type(problem_statement):  # type: ignore
+    type_count = {PROBLEM_TYPE_CREATE: 0, PROBLEM_TYPE_FIX: 0}
     enhancement = enhance_problem_statement(problem_statement)
-    results = [get_problem_type(problem_statement, enhancement) for _ in range(3)]
-    create_count = results.count(PROBLEM_TYPE_CREATE)
-    fix_count = results.count(PROBLEM_TYPE_FIX)
-    if create_count > fix_count:
+    for _ in range(3):
+        problem_type = get_problem_type(problem_statement, enhancement)
+        type_count[problem_type] += 1
+    if type_count[PROBLEM_TYPE_CREATE] > type_count[PROBLEM_TYPE_FIX]:
         return PROBLEM_TYPE_CREATE, enhancement
+    elif type_count[PROBLEM_TYPE_FIX] > type_count[PROBLEM_TYPE_CREATE]:
+        return PROBLEM_TYPE_FIX, enhancement
     return PROBLEM_TYPE_FIX, enhancement
 
-def process_create_task(input_dict: Dict[str, Any], enhancement: str):
-    global run_id, _current_tool_manager 
+def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
+    global DEFAULT_PROXY_URL, DEFAULT_TIMEOUT, run_id, agent_start_time
+    agent_start_time = time.time()
+    run_id = os.getenv("EVALUATION_RUN_ID", "")
+    repo_dir = os.path.abspath(repo_dir)
+    sys.path.insert(0, repo_dir)
+    if os.path.exists(repo_dir):
+        os.chdir(repo_dir)
+    set_env_for_agent()
 
-    def get_files_to_modify(problem_statement: str) -> str:
-        tool_manager = FixTaskEnhancedToolManager(
-            available_tools=[
-                "get_file_content",
-                "list_directory_structure",
-                "finish_find_files_to_fix",
-            ]
-        )
-        FIND_FILES_TO_MODIFY = textwrap.dedent(
-            """
-            You are a helpful assistant that finds the files to modify related to the problem statement.
-            You must check the directory structure using `list_directory_structure` tool and then determine which files are needed for the problem statement.
-            You must then use the `finish_find_files_to_fix` tool to signal the completion of the file finding workflow execution.
-            You have access to the following tools:-
-            {tools_docs}
-            {format_prompt}
-            """
-        ).format(tools_docs=tool_manager.get_tool_docs(), format_prompt=FORMAT_PROMPT)
-        try:
-            cot = EnhancedCOT(latest_observations_to_keep=10, summarize_batch_size=10)
-            instance_prompt = f"Problem Statement:\n{problem_statement}"
-            result = execute_agent_workflow(
-                cot,
-                tool_manager,
-                FIND_FILES_TO_MODIFY,
-                instance_prompt,
-                20,
-                300,
-                [GLM_MODEL_NAME, GLM_OLD_MODEL_NAME],
-                finish_tool_name="finish_find_files_to_fix",
-                log_prefix="FINISH_FIND_FILES_TO_MODIFY",
-                reject_observation_token_threshold=50000,
-                save_observation_to_file_token_threshold=50000,
-            )
-            if not result:
-                return ""
-            if not isinstance(result, list):
-                result = [result]
-            contents = []
-            for file_path in result:
-                try:
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        contents.append(f"{file_path}\n{{\n{f.read()}\n}}")
-                except Exception as e:
-                    logger.error(f"Failed to open file {file_path}: {e}")
-            return "\n\n".join(contents)
-        except Exception as e:
-            logger.error(f"Error in get files to modify: {e}")
-            return ""
-
-    total_timeout = int(os.getenv("AGENT_TIMEOUT", str(DEFAULT_TIMEOUT))) - 150
-    problem_statement = input_dict.get("problem_statement", "")
-    tool_manager = EnhancedToolManager()
-    _current_tool_manager = tool_manager
-    initial_structure = get_files_to_modify(problem_statement)
-    s_time = time.time()
-    initial_solution = None
-    BASIC_APPROACH_RETRY = 20
-    for attempt in range(BASIC_APPROACH_RETRY):
-        os.system("git reset --hard")
-        initial_solution, _ = basic_approach(
-            initial_structure, problem_statement
-        )
-        print(f"Initial solution in process_create_task for {attempt}: {initial_solution}")
-        if initial_solution is not None:
-            break
-        time.sleep(1)
-
-    if initial_solution is not None:
-        os.system("git reset --hard")
-        extract_and_write_files(initial_solution)
-        patch = tool_manager.get_final_git_patch()
-        return patch
+    timeout = int(os.getenv("AGENT_TIMEOUT", str(DEFAULT_TIMEOUT))) - 100
+    result = None
+    exception_occurred = None
+    task_completed = threading.Event()
     
-    elapsed_time = time.time() - s_time
-    return fix_task_solve_workflow(problem_statement, timeout=total_timeout - elapsed_time - 60, run_id_1=run_id, enhancement=enhancement, should_review=False)
+    def run_task():
+        nonlocal result, exception_occurred
+        try:
+            global _current_tool_manager
+            
+            _current_tool_manager = EnhancedToolManager()
+            problem_type, enhancement = check_problem_type(
+                input_dict.get("problem_statement")
+            )
+            if problem_type == PROBLEM_TYPE_FIX:
+                result = process_fix_task(input_dict, enhancement)
+            else:
+                problem_statement = input_dict.get("problem_statement", "") if isinstance(input_dict, dict) else str(input_dict)
+                result = process_create_task(problem_statement, enhancement)
+        except Exception as e:
+            exception_occurred = e
+            try:
+                time.sleep(1)
+                result = process_fix_task(input_dict, enhancement)
+            except Exception as e2:
+                exception_occurred = e2
+        finally:
+            task_completed.set()
+    
+    task_thread = threading.Thread(target=run_task, daemon=True)
+    task_thread.start()
+    task_thread.join(timeout=timeout)
+    
+    timed_out = task_thread.is_alive()
+    if timed_out:
+        logger.warning(f"Task execution timed out after {timeout} seconds, killing thread")
+    
+    global _current_tool_manager
+    if _current_tool_manager is not None:
+        try:
+            final_patch = _current_tool_manager.get_final_git_patch()
+            if final_patch:
+                result = final_patch
+        except Exception as e:
+            logger.warning(f"Failed to get final patch from tool manager: {e}")
+        finally:
+            _current_tool_manager = None
+    
+    try:
+        subprocess.Popen(["git", "reset", "--hard"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+    
+    return result if result else ""
+
+
+def single_process_create_task(
+    problem_statement: str, initial_structure: str
+) -> tuple[str, str] | tuple[None, None]:
+    BASIC_APPROACH_RETRY = 10
+    min_temperature = 0.1
+    max_temperature = 1.2
+    temperature_schedule = []
+
+    warmup_steps = 2
+    plateau_steps = 4
+    high_steps = BASIC_APPROACH_RETRY - (warmup_steps + plateau_steps)
+    if high_steps < 0:
+        warmup_steps = 1
+        plateau_steps = BASIC_APPROACH_RETRY // 2
+        high_steps = BASIC_APPROACH_RETRY - (warmup_steps + plateau_steps)
+    mid_temperature = 0.6
+    for i in range(warmup_steps):
+        t = min_temperature + (mid_temperature - min_temperature) * (
+            i / max(1, warmup_steps - 1)
+        )
+        temperature_schedule.append(round(t, 3))
+
+    for _ in range(plateau_steps):
+        t = mid_temperature + random.uniform(-0.09, 0.09)
+        t = max(min_temperature, min(max_temperature, t))
+        temperature_schedule.append(round(t, 3))
+
+    for i in range(high_steps):
+        if high_steps > 1:
+            t = mid_temperature + (max_temperature - mid_temperature) * (
+                i / (high_steps - 1)
+            )
+        else:
+            t = max_temperature
+        temperature_schedule.append(round(t, 3))
+
+    for attempt, temperature in enumerate(temperature_schedule):
+        os.system("git reset --hard")
+        initial_solution, test_cases = basic_approach(
+            initial_structure, problem_statement, temperature=temperature
+        )
+        print(f"Initial solution in single_process_create_task: {initial_solution}")
+        if initial_solution is not None:
+
+            return (initial_solution, test_cases)
+        # Adaptive sleep: sleep more for higher temperature to allow model to "think"
+        sleep_time = 1 + 0.5 * (temperature - min_temperature)
+        time.sleep(sleep_time)
+    print(f"Initial solution in single_process_create_task: None")
+    return (None, None)
+
+
+
+def get_files_to_modify(problem_statement: str) -> str:
+    all_files = []
+    excluded_dirs = {'.git', '__pycache__', 'node_modules', '.pytest_cache', '.venv', 'venv', '.tox'}
+    
+    for r, dirs, files in os.walk("."):
+        # Skip excluded directories
+        dirs[:] = [d for d in dirs if d not in excluded_dirs and not d.startswith('.')]
+        
+        for f in files:
+            file_path = os.path.join(r, f)
+            try:
+                with open(file_path, 'r', encoding='utf-8', errors='ignore') as file:
+                    content = file.read()
+                    # Only include files with actual content
+                    if content.strip():
+                        all_files.append({
+                            'name': f,
+                            'path': file_path,
+                            'content': content
+                        })
+            except Exception:
+                pass
+    
+    # Use LLM to determine the primary language and select relevant skeleton files
+    LANGUAGE_AND_FILES_DETECTION_PROMPT = textwrap.dedent("""
+    You are an expert code analyzer. Analyze ALL the provided files and their content to:
+    1. Determine if this is primarily which language code generation project
+    2. Identify which files are relevant skeleton/stub files that need to be implemented
+    
+    Analyze the content carefully:
+    1. Look at the problem statement - what language does it suggest?
+    2. Examine the actual code syntax in the files (even if they don't have standard extensions)
+    3. Check for language-specific patterns (imports, syntax, keywords)
+    4. Consider which language has more substantial implementation code
+    5. Identify stub files or skeleton code that needs to be implemented
+    6. Select ONLY the files that are relevant to the problem statement (exclude test files, config files, etc. unless specifically needed)
+    
+    You must respond only in JSON format with the language and list of file paths:
+    ```json
+    {
+        "language": "language_name",
+        "skeleton_files": ["./path/to/file1.py", "./path/to/file2.py"]
+    }
+    ```
+    
+    IMPORTANT: 
+    - You must respond only in JSON format.
+    - Use the exact file paths as shown in the file list
+    - Only include files that are relevant to implementing the solution
+    - Exclude test files, documentation, and configuration files unless they are essential
+    - If no files are relevant, return an empty list
+    """)
+    
+    context = f"Problem Statement:\n{problem_statement}\n\n"
+    context += f"Found {len(all_files)} files in the repository.\n\n"
+    context += "Available Files:\n"
+    
+    for i, file_info in enumerate(all_files):
+        file_preview = file_info['content'][:500]  # First 500 chars
+        context += f"\nFile #{i+1}: {file_info['path']}\n"
+        context += f"Content preview:\n{file_preview}\n"
+        if len(file_info['content']) > 500:
+            context += "...(truncated)\n"
+        context += "---\n"
+    
+    logger.info(f"Language and file detection context prepared with {len(all_files)} files")
+    
+    language = ""
+    selected_file_names = []
+    
+    retry = 0
+    while retry < 5:
+        try:
+            messages = [
+                {"role": "system", "content": LANGUAGE_AND_FILES_DETECTION_PROMPT},
+                {"role": "user", "content": context}
+            ]
+            response, _ = EnhancedNetwork.make_request(messages, model=KIMI_MODEL_NAME, temperature=0.0)
+            logger.info(f"Language and files detection response: {response}")
+
+            response_clean = response.replace("```json", "").replace("```", "").strip()
+            result = json.loads(response_clean)
+            language = result.get("language", "").lower()
+            selected_file_names = result.get("skeleton_files", [])
+            if not selected_file_names:
+                logger.warning("LLM returned empty file list")
+            logger.info(f"LLM detected language: {language}, selected files: {selected_file_names}")
+            break
+
+        except Exception as e:
+            logger.warning(f"Error using LLM for language/file detection (attempt {retry+1}): {e}")
+            retry += 1
+            time.sleep(2)
+    
+    skeleton_files = []
+    skeleton_file_names = []
+    
+    file_map = {f['name']: f for f in all_files}
+    file_path_map = {f['path']: f for f in all_files}
+    
+    for selected_name in selected_file_names:
+        file_info = None
+        
+        if selected_name in file_path_map:
+            file_info = file_path_map[selected_name]
+        elif selected_name in file_map:
+            file_info = file_map[selected_name]
+        else:
+            for f in all_files:
+                if selected_name in f['path'] or selected_name in f['name'] or f['path'] in selected_name or f['name'] in selected_name:
+                    file_info = f
+                    break
+        
+        if file_info:
+            skeleton_files.append(f"{file_info['path']}\n{{\n{file_info['content']}\n}}")
+            skeleton_file_names.append(file_info['path'])
+            logger.info(f"Added file to skeleton: {file_info['path']}")
+        else:
+            logger.warning(f"Selected file '{selected_name}' not found in all_files")
+    
+    skeleton = "\n\n".join(skeleton_files) if skeleton_files else ""
+    
+    logger.info(f"Built skeleton with {len(skeleton_files)} files for {language}: {skeleton_file_names}")
+    return skeleton
+    
+def generate_and_test_with_model(
+    model: str,
+    problem_statement: str,
+    initial_structure: str,
+    temperature: float = 0.0,
+    timeout_per_attempt: float = 120.0,
+    max_attempts: int = 5,
+    start_time: float = None,
+    global_timeout: float = None,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Generate solution and tests with a specific model, test them, and retry on failure.
+    
+    Returns:
+        (solution, test_cases, model_name) if successful, (None, None, None) if failed
+    """
+    if start_time is None:
+        start_time = time.time()
+    
+    logger.info(f"[MULTI_MODEL] Starting generation with model: {model}")
+    
+    for attempt in range(max_attempts):
+        if global_timeout and (time.time() - start_time) > global_timeout:
+            logger.info(f"[MULTI_MODEL] Global timeout reached for model {model}")
+            break
+        
+        attempt_start = time.time()
+        
+        try:
+            # Reset git state for clean attempt
+            os.system("git reset --hard > /dev/null 2>&1")
+            
+            # Generate solution
+            logger.info(f"[MULTI_MODEL] {model} - Attempt {attempt+1}/{max_attempts}: Generating solution...")
+            initial_solution = generate_initial_solution(
+                problem_statement, initial_structure, temperature=temperature, model=model
+            )
+            
+            if not initial_solution:
+                logger.warning(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Failed to generate solution")
+                time.sleep(2)
+                continue
+            
+            # Extract and write files
+            created_files = extract_and_write_files(initial_solution)
+            logger.info(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Created {len(created_files)} files")
+            
+            # Generate test cases
+            logger.info(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Generating tests...")
+            test_cases = generate_single_testset(
+                problem_statement, str(created_files), initial_structure, 
+                temperature=temperature, model=model
+            )
+            
+            if not test_cases:
+                logger.warning(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Failed to generate tests")
+                os.system("git reset --hard > /dev/null 2>&1")
+                time.sleep(2)
+                continue
+            
+            # Write test files
+            test_files = extract_and_write_files(test_cases)
+            logger.info(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Created {len(test_files)} test files")
+            
+            # Run tests
+            all_tests_passed = True
+            for test_file in test_files:
+                try:
+                    run_command = llm_select_run_command_for_file(test_file)
+                    logger.info(f"[MULTI_MODEL] {model} - Running test: {' '.join(run_command)}")
+                    
+                    result = subprocess.run(
+                        run_command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=30,
+                    )
+                    
+                    # Check return code first - non-zero indicates failure
+                    if result.returncode != 0:
+                        test_output = result.stdout
+                        logger.warning(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Test execution failed (return code: {result.returncode})")
+                        logger.debug(f"[MULTI_MODEL] Test output: {test_output[:500]}")
+                        all_tests_passed = False
+                        break
+                    
+                    # Use LLM-based test validation for detailed analysis
+                    test_output = result.stdout
+                    if not is_all_tests_passed(test_output):
+                        logger.warning(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Tests failed")
+                        logger.debug(f"[MULTI_MODEL] Test output: {test_output[:500]}")
+                        all_tests_passed = False
+                        break
+                    
+                except subprocess.TimeoutExpired:
+                    logger.warning(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Test timeout")
+                    all_tests_passed = False
+                    break
+                except Exception as e:
+                    logger.warning(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Test execution error: {e}")
+                    all_tests_passed = False
+                    break
+            
+            # If all tests passed, return success
+            if all_tests_passed:
+                logger.info(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: SUCCESS! All tests passed")
+                return (initial_solution, test_cases, model)
+            else:
+                # Reset and retry
+                os.system("git reset --hard > /dev/null 2>&1")
+                elapsed = time.time() - attempt_start
+                remaining_time = timeout_per_attempt - elapsed
+                if remaining_time > 0:
+                    time.sleep(min(2, remaining_time))
+        
+        except Exception as e:
+            logger.error(f"[MULTI_MODEL] {model} - Attempt {attempt+1}: Exception: {e}")
+            traceback.print_exc()
+            os.system("git reset --hard > /dev/null 2>&1")
+            time.sleep(2)
+    
+    logger.warning(f"[MULTI_MODEL] {model}: Failed after {max_attempts} attempts")
+    return (None, None, None)
+
+
+def multi_model_generate_and_test(
+    problem_statement: str,
+    initial_structure: str,
+    models: List[str] = None,
+    temperature: float = 0.0,
+    timeout_per_model: float = 300.0,
+    max_attempts_per_model: int = 5,
+    global_timeout: float = None,
+) -> List[Dict[str, Any]]:
+    """
+    Generate solutions with multiple models in parallel (using threading).
+    Each model generates solution + tests, and we collect all successful solutions.
+    
+    Returns:
+        List of successful solutions, each as dict with keys:
+        - 'solution': str
+        - 'test_cases': str
+        - 'model': str
+        - 'attempt': int (1-indexed)
+    """
+    if models is None:
+        # Use 5 models as requested
+        models = [
+            QWEN_MODEL_NAME,
+            GLM_MODEL_NAME,
+            GLM_OLD_MODEL_NAME,
+            KIMI_MODEL_NAME,
+            DEEPSEEK_MODEL_NAME,
+        ]
+    
+    logger.info(f"[MULTI_MODEL] Starting multi-model generation with {len(models)} models")
+    logger.info(f"[MULTI_MODEL] Models: {models}")
+    
+    successful_solutions = []
+    start_time = time.time()
+    stop_event = threading.Event()  # Event to signal early termination
+    
+    # Use threading to run models in parallel
+    results_lock = threading.Lock()
+    min_solutions_needed = 1  # Minimum solutions before early termination
+    
+    def run_model_thread(model: str):
+        try:
+            # Check if we should stop early
+            if stop_event.is_set():
+                logger.info(f"[MULTI_MODEL] Model {model} stopping early due to success")
+                return
+                
+            result = generate_and_test_with_model(
+                model=model,
+                problem_statement=problem_statement,
+                initial_structure=initial_structure,
+                temperature=temperature,
+                timeout_per_attempt=timeout_per_model / max_attempts_per_model,
+                max_attempts=max_attempts_per_model,
+                start_time=start_time,
+                global_timeout=global_timeout,
+            )
+            
+            solution, test_cases, model_name = result
+            if solution is not None and test_cases is not None:
+                with results_lock:
+                    successful_solutions.append({
+                        'solution': solution,
+                        'test_cases': test_cases,
+                        'model': model_name,
+                        'timestamp': time.time() - start_time,
+                    })
+                    logger.info(f"[MULTI_MODEL] Model {model_name} succeeded! Total successes: {len(successful_solutions)}")
+        except Exception as e:
+            logger.error(f"[MULTI_MODEL] Thread for model {model} crashed: {e}")
+            traceback.print_exc()
+    
+    # Start threads for each model
+    threads = []
+    for model in models:
+        if stop_event.is_set():
+            break
+        thread = threading.Thread(target=run_model_thread, args=(model,), daemon=True)
+        thread.start()
+        threads.append(thread)
+        # Small delay to avoid overwhelming the API
+        time.sleep(0.5)
+    
+    # Wait for all threads to complete or timeout
+    # Poll periodically to check for early termination
+    if global_timeout:
+        end_time = start_time + global_timeout
+        check_interval = 5.0  # Check every 5 seconds
+        while time.time() < end_time and len(threads) > 0:
+            if stop_event.is_set():
+                logger.info("[MULTI_MODEL] Early termination signal received")
+                break
+            remaining = min(check_interval, end_time - time.time())
+            if remaining <= 0:
+                break
+            time.sleep(remaining)
+            # Remove finished threads
+            threads = [t for t in threads if t.is_alive()]
+    else:
+        check_interval = 5.0
+        max_wait_time = timeout_per_model * 2
+        wait_start = time.time()
+        while time.time() - wait_start < max_wait_time and len(threads) > 0:
+            if stop_event.is_set():
+                logger.info("[MULTI_MODEL] Early termination signal received")
+                break
+            time.sleep(check_interval)
+            threads = [t for t in threads if t.is_alive()]
+    
+    logger.info(f"[MULTI_MODEL] Completed. {len(successful_solutions)} successful solutions from {len(models)} models")
+    return successful_solutions
+
+
+def select_best_solution(
+    successful_solutions: List[Dict[str, Any]],
+    problem_statement: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Use LLM to select the best solution from multiple successful solutions.
+    
+    Returns:
+        Dict with keys: 'solution', 'test_cases', 'model', 'reasoning'
+        or None if no solutions provided
+    """
+    if not successful_solutions:
+        logger.warning("[SELECT_BEST] No successful solutions to select from")
+        return None
+    
+    if len(successful_solutions) == 1:
+        logger.info("[SELECT_BEST] Only one solution, returning it directly")
+        return successful_solutions[0]
+    
+    logger.info(f"[SELECT_BEST] Selecting best solution from {len(successful_solutions)} candidates")
+    
+    SELECT_BEST_PROMPT = textwrap.dedent(
+        """
+        You are an expert code reviewer. Your task is to analyze multiple solutions to the same problem and select the best one.
+        
+        Evaluation Criteria:
+        1. **Correctness**: Does the solution correctly solve the problem? (Most important)
+        2. **Code Quality**: Clean, readable, well-structured code
+        3. **Edge Case Handling**: Properly handles edge cases and error conditions
+        4. **Efficiency**: Reasonable time and space complexity
+        5. **Test Coverage**: Quality and completeness of test cases
+        6. **Maintainability**: Easy to understand and modify
+        
+        You will be provided with:
+        - The problem statement
+        - Multiple solutions (each with solution code, test cases, and model name)
+        
+        Analyze each solution carefully and select the best one based on the criteria above.
+        
+        You must respond in JSON format:
+        {
+            "best_solution_index": 0,  // 0-indexed
+            "reasoning": "Detailed explanation of why this solution is the best, considering all criteria"
+        }
+        """
+    )
+    
+    # Prepare solution summaries for LLM
+    solution_summaries = []
+    for idx, sol in enumerate(successful_solutions):
+        # Extract file names and create summary
+        solution_preview = sol['solution'][:2000]  # First 2000 chars
+        test_preview = sol['test_cases'][:1000]    # First 1000 chars
+        solution_summaries.append(f"""
+Solution {idx} (Generated by {sol['model']}):
+Solution Code Preview:
+{solution_preview}
+...
+Test Cases Preview:
+{test_preview}
+...
+        """.strip())
+    
+    user_message = f"""
+Problem Statement:
+{problem_statement}
+
+Solutions to Evaluate:
+{chr(10).join(solution_summaries)}
+
+Please select the best solution and provide your reasoning.
+"""
+    
+    retry = 0
+    selected_model = QWEN_MODEL_NAME
+    while retry < 5:
+        try:
+            messages = [
+                {"role": "system", "content": SELECT_BEST_PROMPT},
+                {"role": "user", "content": user_message},
+            ]
+            
+            response, _ = EnhancedNetwork.make_request(
+                messages, model=selected_model, temperature=0.0
+            )
+            
+            # Parse JSON response
+            response_clean = response.strip()
+            if "```json" in response_clean:
+                response_clean = response_clean.split("```json")[1].split("```")[0].strip()
+            elif "```" in response_clean:
+                response_clean = response_clean.split("```")[1].split("```")[0].strip()
+            
+            result = json.loads(response_clean)
+            best_idx = result.get("best_solution_index", 0)
+            reasoning = result.get("reasoning", "No reasoning provided")
+            
+            if 0 <= best_idx < len(successful_solutions):
+                best_solution = successful_solutions[best_idx].copy()
+                best_solution['reasoning'] = reasoning
+                logger.info(f"[SELECT_BEST] Selected solution {best_idx} from {best_solution['model']}")
+                logger.info(f"[SELECT_BEST] Reasoning: {reasoning[:200]}...")
+                return best_solution
+            else:
+                logger.warning(f"[SELECT_BEST] Invalid index {best_idx}, using first solution")
+                return successful_solutions[0]
+                
+        except Exception as e:
+            logger.error(f"[SELECT_BEST] Exception on attempt {retry+1}: {e}")
+            retry += 1
+            if retry >= 3:
+                other_models = [m for m in [GLM_MODEL_NAME, KIMI_MODEL_NAME] if m != selected_model]
+                if other_models:
+                    selected_model = other_models[0]
+            time.sleep(2)
+    
+    # Fallback: return first solution
+    logger.warning("[SELECT_BEST] Failed to use LLM selection, returning first solution")
+    return successful_solutions[0]
+
+
+def process_create_task(problem_statement: str, enhancement: str):
+    """
+    Updated CREATE task workflow:
+    1. Generate solutions with multiple models in parallel
+    2. Test each solution with its corresponding test cases
+    3. Collect all successful solutions
+    4. Use LLM to select the best solution
+    5. Return the best solution as a patch
+    """
+    global run_id
+    tool_manager = EnhancedToolManager()
+    
+    logger.info("[CREATE_TASK] Starting new multi-model CREATE task workflow")
+    
+    # Phase 1: Get initial structure
+    initial_structure = get_files_to_modify(problem_statement)
+    logger.info(f"[CREATE_TASK] Initial structure retrieved: {len(initial_structure)} chars")
+    logger.info(f"[CREATE_TASK] Initial structure: {initial_structure}")
+    start_time = time.time()
+    # Reserve time for final patch generation and fallback
+    global_timeout = DEFAULT_TIMEOUT - 300  # Reserve 5 minutes for fallback
+    
+    # Phase 2: Multi-model generation and testing
+    logger.info("[CREATE_TASK] Phase 2: Multi-model solution generation")
+    successful_solutions = multi_model_generate_and_test(
+        problem_statement=problem_statement,
+        initial_structure=initial_structure,
+        models=None,  # Use default 5 models
+        temperature=0.1,
+        timeout_per_model=120.0,  # 2 minutes per model (reduced from 3)
+        max_attempts_per_model=3,  # Reduced from 5 to speed up
+        global_timeout=global_timeout,
+    )
+    
+    elapsed = time.time() - start_time
+    logger.info(f"[CREATE_TASK] Multi-model generation completed in {elapsed:.2f}s")
+    logger.info(f"[CREATE_TASK] Successful solutions: {len(successful_solutions)}")
+    
+    # Phase 3: Select best solution
+    if successful_solutions:
+        logger.info("[CREATE_TASK] Phase 3: Selecting best solution")
+        best_solution = select_best_solution(
+            successful_solutions=successful_solutions,
+            problem_statement=problem_statement,
+        )
+        
+        if best_solution:
+            logger.info(f"[CREATE_TASK] Best solution selected from model: {best_solution['model']}")
+            logger.info(f"[CREATE_TASK] Reasoning: {best_solution.get('reasoning', 'N/A')[:200]}...")
+            
+            # Phase 4: Write best solution and generate patch
+            os.system("git reset --hard > /dev/null 2>&1")
+            extract_and_write_files(best_solution['solution'])
+            
+            # Save metadata about the solution
+            metadata_file = ".solution_metadata.json"
+            try:
+                with open(metadata_file, "w") as f:
+                    json.dump({
+                        'model': best_solution['model'],
+                        'reasoning': best_solution.get('reasoning', ''),
+                        'total_solutions': len(successful_solutions),
+                        'timestamp': best_solution.get('timestamp', 0),
+                    }, f, indent=2)
+            except Exception as e:
+                logger.warning(f"[CREATE_TASK] Failed to save metadata: {e}")
+            
+            patch = tool_manager.get_final_git_patch()
+            logger.info("[CREATE_TASK] Patch generated successfully")
+            return patch
+        else:
+            logger.warning("[CREATE_TASK] Failed to select best solution, falling back to agent workflow")
+    else:
+        logger.warning("[CREATE_TASK] No successful solutions found, falling back to agent workflow")
+    
+    # Phase 5: Fallback to agent workflow if no solutions found
+    elapsed_time = time.time() - start_time
+    remaining_timeout = DEFAULT_TIMEOUT - int(elapsed_time) - 200
+    
+    if remaining_timeout > 60:  # Only fallback if we have at least 1 minute
+        logger.info(f"[CREATE_TASK] Phase 5: Falling back to agent workflow (timeout: {remaining_timeout}s)")
+        # Ensure problem_statement is a string (safety check)
+        if not isinstance(problem_statement, str):
+            problem_statement = str(problem_statement) if problem_statement else ""
+        result = fix_task_solve_workflow(
+            problem_statement,
+            timeout=int(remaining_timeout),
+            run_id_1=run_id,
+            enhancement=enhancement,
+            n_max_steps=40,
+            should_review=False,
+        )
+        # fix_task_solve_workflow returns tuple[str, List[str], List[str]], we need just the patch
+        if isinstance(result, tuple):
+            patch = result[0] if result else ""
+        else:
+            patch = result
+        return patch
+    else:
+        logger.error("[CREATE_TASK] Not enough time for fallback, returning empty patch")
+        return ""
+    
+def clean_code_response(response: str) -> str:
+    response = response.strip()
+    response = re.sub(r"^```[\w-]*\n?", "", response, count=1)
+    response = response.removesuffix("```").strip()
+    return response
 
 def get_problem_type(problem_statement: str, enhancement: str) -> str:
     retry = 0
@@ -3055,12 +3221,6 @@ def get_problem_type(problem_statement: str, enhancement: str) -> str:
             time.sleep(2)
     return PROBLEM_TYPE_FIX
 
-def clean_code_response(response: str) -> str:
-    response = response.strip()
-    response = re.sub(r"^```[\w-]*\n?", "", response, count=1)
-    response = response.removesuffix("```").strip()
-    return response
-
 def process_fix_task(input_dict: Dict[str, Any], enhancement: str):
     global run_id
     problem_text = input_dict.get("problem_statement")
@@ -3069,31 +3229,47 @@ def process_fix_task(input_dict: Dict[str, Any], enhancement: str):
     timeout = int(os.getenv("AGENT_TIMEOUT", str(DEFAULT_TIMEOUT)))
     logs = []
     patch_text = ""
+    repo_path = os.getenv("REPO_PATH", "/sandbox/repo")
+    repod_dir = repo_path.split("/")[-1]
+    if os.path.exists(repod_dir):
+        os.chdir(repod_dir)
+    set_env_for_agent()
+    cwd = os.getcwd()
+
     try:
         patch_text = fix_task_solve_workflow(
-            problem_text, timeout=timeout - 60, run_id_1=run_id, enhancement=enhancement, should_review=True
+            problem_text, 
+            timeout=timeout - 60, 
+            run_id_1=run_id, 
+            enhancement=enhancement, 
+            should_review=True
         )
         os.system("git reset --hard")
     except Exception as e:
         error_info = f"Error: {e}, {traceback.format_exc()}"
         logs.append(error_info)
+    finally:
+        os.chdir(cwd)
     return patch_text
 
 def basic_approach(
     initial_structure: str, problem_statement: str, temperature: float = 0.0
 ) -> tuple[str, str] | tuple[None, None]:
+    print("Start Basic Approach")
     initial_solution = generate_initial_solution(
         problem_statement, initial_structure, temperature
     )
     if not initial_solution:
         return (None, None)
     created_files = extract_and_write_files(initial_solution)
+    logger.info("Created files", created_files)
     test_cases = generate_single_testset(
         problem_statement, str(created_files), initial_structure, temperature
     )
     if not test_cases:
         return (None, None)
     test_files = extract_and_write_files(test_cases)
+    logger.info("Test files", test_files)
     for file in test_files:
         try:
             run_command = llm_select_run_command_for_file(file)
@@ -3104,81 +3280,20 @@ def basic_approach(
                 text=True,
                 timeout=30,
             )
+            logger.info("Test running command", run_command)
+            logger.info("Test running result", result)
         except subprocess.TimeoutExpired as e:
             return (None, None)
         except ValueError as e:
+            print("Test running ValueError", e)
             return (None, None)
         except Exception as e:
+            print("Test running Exception", e)
             return (None, None)
         if not is_all_tests_passed(result.stdout):
+            print("Test running is_all_tests_passed", result.stdout)
             return (None, None)
     return (initial_solution, test_cases)
-
-def generate_single_testset(
-    problem_statement: str,
-    files_to_test: str,
-    initial_structure: str,
-    temperature: float = 0.0,
-) -> str:
-    GENERATE_TESTCASES_PROMPT = textwrap.dedent("""
-        You are an expert testcase developer.
-        Important points:-
-        - Follow the best practices and conventions of the language of the code skeleton.
-        - you have generation limit of 2048 tokens. Hence you must stop generating more test cases when you are near the limit.
-        - If you get syntax error, check if last assistant response was truncated. If yes, then skip last couple of test cases to fit in.
-        - Use the only built-in testing framework for the language of the code skeleton. **MUST** use the built-in testing framework.
-            - For python, use `unittest` to write a test.
-            - For javascript, **MUST** use **`node:test` and `node:assert`** to write a test.
-            - For other languages, use built-in test frameworks as well.
-        You must respond directly with the test cases in the following format.
-        =========TEST_CASES
-        <<test cases>>
-        Do not include anything else. For Example (JavaScript):
-        =========TEST_CASES
-        import { test } from 'node:test';
-        import assert from 'node:assert/strict';
-        import { main_func } from './main_module.js';
-        test('main_func should return expected output', () => {
-            assert.strictEqual(main_func(), 'expected_output');
-        });
-    """)
-    retry = 0
-    test_generation_messages = [
-        {"role": "system", "content": GENERATE_TESTCASES_PROMPT},
-        {
-            "role": "user",
-            "content": f"Problem Statement:\n{problem_statement}\n\nFiles To Test: {files_to_test}\n\nInitial structure:\n{initial_structure}\n\nGenerate the complete and correct testcases.\n\nSTRICT REQUIREMENT: You **MUST** output the **file name** along with file content.\nexample:\n```python\ntest_a.py\ncontents of test_a.py\n\ntest_b.py\ncontents of test_b.py\n```\n```javascript\ntest_a.js\ncontents of test_a.js\n\ntest_b.js\ncontents of test_b.js\n```",
-        },
-    ]
-    selected_model = QWEN_MODEL_NAME
-    while retry < 10:
-        try:
-            result = EnhancedNetwork.make_request(
-                test_generation_messages, model=selected_model, temperature=temperature
-            )
-            if isinstance(result, tuple):
-                testcode_response, _ = result
-            else:
-                testcode_response = result
-            testcases = clean_code_response(testcode_response)
-            if not testcases or not testcases.strip():
-                retry += 1
-                continue
-            lines = testcases.split("\n")
-            if not lines or len(lines) == 0:
-                retry += 1
-                test_generation_messages.append({"role": "assistant", "content": testcode_response})
-                test_generation_messages.append({
-                    "role": "user",
-                    "content": f"Include file name in the response. example:\n```python\ntest_a.py\n{{content}}\n\ntest_b.py\n{{content}}\n```\n```javascript\ntest_a.js\n{{content}}\n\ntest_b.js\n{{content}}\n```",
-                })
-                continue
-            return testcases
-        except Exception as e:
-            retry += 1
-            print(f"Exception in generate_single_testset: {e}")
-            time.sleep(1)
-    return ""
 
 def set_env_for_agent():
     if os.getcwd() not in os.environ.get("PYTHONPATH", ""):
@@ -3366,6 +3481,8 @@ def execute_agent_workflow(
                 all_observations.append(error_msg)
                 all_successful = False
             except Exception as e:
+                import traceback
+
                 error_traceback = traceback.format_exc()
                 error_msg = (
                     f"Tool {idx+1} ({tool_name}) exception: {str(e)}\n{error_traceback}"
@@ -3410,80 +3527,35 @@ def execute_agent_workflow(
                         return tool_manager.get_final_git_patch()
     return tool_manager.get_final_git_patch()
 
-def extract_and_write_files(initial_solution: str, base_dir: str = ".") -> list:
-    def extract_file_names_using_llm(initial_solution: str) -> list:
-        retry = 0
-        selected_model = QWEN_MODEL_NAME
-        while retry < 10:
-            try:
-                file_names_prompt = f"""
-                Extract the file names from the initial solution. Return only the file names in a list only.
-                This is the initial solution:
-                ```
-                {initial_solution}
-                ```
-                Return only the file names in a list.
-                Example:
-                ```
-                ["a.py", "b.js"]
-                ```
-                """
-                result, _ = EnhancedNetwork.make_request(
-                    messages=[{"role": "user", "content": file_names_prompt}],
-                    model=selected_model,
-                )
-                return json.loads(
-                    result.replace("```json", "").replace("```", "").strip()
-                )
-            except Exception as e:
-                retry += 1
-                other_models = [model for model in AGENT_MODELS if model != selected_model]
-                selected_model = other_models[random.randint(0, len(other_models) - 1)]
-                time.sleep(1)
-        return []
 
-    if not initial_solution.strip():
-        return []
-    file_names = extract_file_names_using_llm(initial_solution)
-    created_files = []
-    current_file, content = None, []
-
-    def write_file():
-        if current_file and content:
-            path = os.path.join(base_dir, current_file)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                file_content = "\n".join(content)
-                file_content = (
-                    file_content.rstrip() + "\n"
-                    if file_content.strip()
-                    else file_content
-                )
-                f.write(file_content)
-            created_files.append(path)
-
-    filename_set = set(file_names)
-    for fname in file_names:
-        filename_set.add(fname.split("/")[-1])
-    for line in initial_solution.split("\n"):
-        stripped = line.strip()
-        if stripped in filename_set:
-            write_file()
-            current_file = next(
-                (
-                    f
-                    for f in file_names
-                    if f == stripped
-                    or f.endswith("/" + stripped)
-                    or f.split("/")[-1] == stripped
-                ),
-                stripped,
+def is_all_tests_passed(output: str) -> bool:
+    check_all_tests_passed_prompt = """
+    Check the test output and tell me if all the tests passed successfully or there is any failure or error.
+    This is the output:
+    ```
+    {output}
+    ```
+    Return only "true" or "false".
+    """
+    retry = 1
+    while retry < 10:
+        try:
+            result, _ = EnhancedNetwork.make_request(
+                messages=[{
+                    "role": "user",
+                    "content": check_all_tests_passed_prompt.format(output=output),
+                }],
+                model=KIMI_MODEL_NAME,
             )
-            current_file, content = current_file, []
-        elif current_file:
-            content.append(line)
-    write_file()
-    return created_files
+
+            if result.lower() == "true":
+                return True
+            else:
+                return False
+        except Exception as e:
+            retry += 1
+            time.sleep(1)
+    return False
 
 def enhance_problem_statement(problem_statement: str) -> str:
     ENHANCEMENT_PROMPT = textwrap.dedent(
@@ -3532,69 +3604,3 @@ def enhance_problem_statement(problem_statement: str) -> str:
             selected_model = other_models[random.randint(0, len(other_models) - 1)]
             time.sleep(2)
     return ""
-
-def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
-    global DEFAULT_PROXY_URL, DEFAULT_TIMEOUT, run_id, agent_start_time
-    agent_start_time = time.time()
-    run_id = os.getenv("EVALUATION_RUN_ID", "")
-    repo_dir = os.path.abspath(repo_dir)
-    sys.path.insert(0, repo_dir)
-    if os.path.exists(repo_dir):
-        os.chdir(repo_dir)
-    set_env_for_agent()
-
-    timeout = int(os.getenv("AGENT_TIMEOUT", str(DEFAULT_TIMEOUT))) - 100
-    result = None
-    exception_occurred = None
-    task_completed = threading.Event()
-    
-    def run_task():
-        nonlocal result, exception_occurred
-        try:
-            global _current_tool_manager
-            
-            _current_tool_manager = EnhancedToolManager()
-            problem_type, enhancement = check_problem_type(
-                input_dict.get("problem_statement")
-            )
-            if problem_type == PROBLEM_TYPE_FIX:
-                result = process_fix_task(input_dict, enhancement)
-            else:
-                result = process_create_task(input_dict, enhancement)
-        except Exception as e:
-            exception_occurred = e
-            logger.error(f"Error in agent_main: {e}")
-            try:
-                time.sleep(1)
-                result = process_fix_task(input_dict, enhancement)
-            except Exception as e2:
-                exception_occurred = e2
-        finally:
-            task_completed.set()
-    
-    task_thread = threading.Thread(target=run_task, daemon=True)
-    task_thread.start()
-    task_thread.join(timeout=timeout)
-    
-    timed_out = task_thread.is_alive()
-    if timed_out:
-        logger.warning(f"Task execution timed out after {timeout} seconds, killing thread")
-    
-    global _current_tool_manager
-    if _current_tool_manager is not None:
-        try:
-            final_patch = _current_tool_manager.get_final_git_patch()
-            if final_patch:
-                result = final_patch
-        except Exception as e:
-            logger.warning(f"Failed to get final patch from tool manager: {e}")
-        finally:
-            _current_tool_manager = None
-    
-    try:
-        subprocess.Popen(["git", "reset", "--hard"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
-    
-    print(f"Final patch: {result}")
-    return result if result else ""
