@@ -330,6 +330,137 @@ class FileSystemOperations:
             return "Search results are too long. Please refine your search term into more specific terms."
         return output
 
+    def get_file_content(
+        self,
+        file_path: str,
+        search_start_line: int = None,
+        search_end_line: int = None,
+        search_term: str = None,
+        limit: int = 1000,
+        add_line_numbers: bool = False,
+        search_in_file_callback=None,
+    ) -> str:
+        
+        def add_line_numbers_to_content(content: str, start_line: int = 1) -> str:
+            lines = content.splitlines()
+            numbered_lines = []
+            for i, line in enumerate(lines):
+                line_num = start_line + i
+                numbered_lines.append(f"{line_num:6}|{line}")
+            return "\n".join(numbered_lines)
+
+        if search_term and search_in_file_callback:
+            return search_in_file_callback(file_path, search_term)
+
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            if search_start_line is not None or search_end_line is not None:
+
+                lines = f.readlines()
+                start_idx = max(0, (search_start_line or 1) - 1)
+                end_idx = min(len(lines), search_end_line or len(lines))
+                content = "".join(lines[start_idx:end_idx])
+                if add_line_numbers:
+                    result = add_line_numbers_to_content(content, start_idx + 1)
+                else:
+                    result = content
+            else:
+                content = f.read()
+                if add_line_numbers:
+                    result = add_line_numbers_to_content(content, 1)
+                else:
+                    result = content
+
+        return Utils.limit_strings(result, n=limit) if limit != -1 else result
+
+    def list_directory_structure(self, directory_path: str, max_depth: int = 0) -> str:
+        if not os.path.exists(directory_path):
+            return f"Error: Directory '{directory_path}' does not exist."
+        if not os.path.isdir(directory_path):
+            return f"Error: '{directory_path}' is not a directory."
+        
+        ignore = {
+            ".git",
+            "__pycache__",
+            ".pytest_cache",
+            "node_modules",
+            ".tox",
+            ".venv",
+            "venv",
+            ".eggs"
+        }
+
+        def tree(path: str, prefix: str = "", depth: int = 0, current_max_depth: int = 0) -> list[str]:
+            if depth > current_max_depth:
+                return []
+
+            try:
+                items = sorted(os.listdir(path))
+            except (PermissionError, OSError) as e:
+                return [f"{prefix}[Error reading directory: {str(e)}]"]
+
+            dirs = [
+                i for i in items
+                if os.path.isdir(os.path.join(path, i))
+                and not i.startswith(".")
+                and i not in ignore
+                and not i.endswith(".egg-info")
+            ]
+
+            files = [
+                i for i in items
+                if os.path.isfile(os.path.join(path, i))
+                and not i.startswith(".")
+            ]
+
+            lines: list[str] = []
+
+            for idx, d in enumerate(dirs):
+                is_last = (idx == len(dirs) - 1) and not files
+                branch = "└── " if is_last else "├── "
+                new_prefix = prefix + ("    " if is_last else "│   ")
+
+                lines.append(f"{prefix}{branch}{d}/")
+                lines.extend(tree(os.path.join(path, d), new_prefix, depth + 1, current_max_depth))
+
+            for idx, f in enumerate(files):
+                is_last = idx == len(files) - 1
+                branch = "└── " if is_last else "├── "
+                lines.append(f"{prefix}{branch}{f}")
+
+            return lines
+
+        def count_tokens(text: str) -> int:
+            try:
+                if 'Utils' in globals() and hasattr(Utils, 'count_tokens'):
+                    return Utils.count_tokens(text)
+            except (NameError, AttributeError):
+                pass
+            return len(text) // 4
+
+        MAX_TOKENS = 3000
+        current_depth = max_depth
+        
+        while current_depth >= 0:
+            entries = tree(directory_path, "", 0, current_depth)
+            result = f"Directory structure (depth={current_depth}):\n{directory_path}/\n" + "\n".join(entries)
+            
+            token_count = count_tokens(result)
+            
+            if token_count <= MAX_TOKENS:
+                if current_depth < max_depth:
+                    result += f"\n\n[Note: Requested depth {max_depth} exceeded token limit. Showing depth {current_depth} instead ({token_count} tokens).]"
+                return result
+            
+            if current_depth == 0:
+                result += f"\n\n[Warning: Result exceeds token limit ({token_count} tokens > {MAX_TOKENS} tokens). Consider using a more specific directory_path.]"
+                return result
+            
+            current_depth -= 1
+        
+        entries = tree(directory_path, "", 0, 0)
+        result = f"Directory structure (depth=0):\n{directory_path}/\n" + "\n".join(entries)
+        return result
+
 class TestManager:
     """Manages test execution and test case analysis."""
     
@@ -1376,137 +1507,6 @@ class EnhancedCOT:
             self.inference_error_counter = inference_error_counter
             self.request_data = request_data
             self.is_deleted = False
-
-    def get_file_content(
-        self,
-        file_path: str,
-        search_start_line: int = None,
-        search_end_line: int = None,
-        search_term: str = None,
-        limit: int = 1000,
-        add_line_numbers: bool = False,
-        search_in_file_callback=None,
-    ) -> str:
-        
-        def add_line_numbers_to_content(content: str, start_line: int = 1) -> str:
-            lines = content.splitlines()
-            numbered_lines = []
-            for i, line in enumerate(lines):
-                line_num = start_line + i
-                numbered_lines.append(f"{line_num:6}|{line}")
-            return "\n".join(numbered_lines)
-
-        if search_term and search_in_file_callback:
-            return search_in_file_callback(file_path, search_term)
-
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            if search_start_line is not None or search_end_line is not None:
-
-                lines = f.readlines()
-                start_idx = max(0, (search_start_line or 1) - 1)
-                end_idx = min(len(lines), search_end_line or len(lines))
-                content = "".join(lines[start_idx:end_idx])
-                if add_line_numbers:
-                    result = add_line_numbers_to_content(content, start_idx + 1)
-                else:
-                    result = content
-            else:
-                content = f.read()
-                if add_line_numbers:
-                    result = add_line_numbers_to_content(content, 1)
-                else:
-                    result = content
-
-        return Utils.limit_strings(result, n=limit) if limit != -1 else result
-
-    def list_directory_structure(self, directory_path: str, max_depth: int = 0) -> str:
-        if not os.path.exists(directory_path):
-            return f"Error: Directory '{directory_path}' does not exist."
-        if not os.path.isdir(directory_path):
-            return f"Error: '{directory_path}' is not a directory."
-        
-        ignore = {
-            ".git",
-            "__pycache__",
-            ".pytest_cache",
-            "node_modules",
-            ".tox",
-            ".venv",
-            "venv",
-            ".eggs"
-        }
-
-        def tree(path: str, prefix: str = "", depth: int = 0, current_max_depth: int = 0) -> list[str]:
-            if depth > current_max_depth:
-                return []
-
-            try:
-                items = sorted(os.listdir(path))
-            except (PermissionError, OSError) as e:
-                return [f"{prefix}[Error reading directory: {str(e)}]"]
-
-            dirs = [
-                i for i in items
-                if os.path.isdir(os.path.join(path, i))
-                and not i.startswith(".")
-                and i not in ignore
-                and not i.endswith(".egg-info")
-            ]
-
-            files = [
-                i for i in items
-                if os.path.isfile(os.path.join(path, i))
-                and not i.startswith(".")
-            ]
-
-            lines: list[str] = []
-
-            for idx, d in enumerate(dirs):
-                is_last = (idx == len(dirs) - 1) and not files
-                branch = "└── " if is_last else "├── "
-                new_prefix = prefix + ("    " if is_last else "│   ")
-
-                lines.append(f"{prefix}{branch}{d}/")
-                lines.extend(tree(os.path.join(path, d), new_prefix, depth + 1, current_max_depth))
-
-            for idx, f in enumerate(files):
-                is_last = idx == len(files) - 1
-                branch = "└── " if is_last else "├── "
-                lines.append(f"{prefix}{branch}{f}")
-
-            return lines
-
-        def count_tokens(text: str) -> int:
-            try:
-                if 'Utils' in globals() and hasattr(Utils, 'count_tokens'):
-                    return Utils.count_tokens(text)
-            except (NameError, AttributeError):
-                pass
-            return len(text) // 4
-
-        MAX_TOKENS = 3000
-        current_depth = max_depth
-        
-        while current_depth >= 0:
-            entries = tree(directory_path, "", 0, current_depth)
-            result = f"Directory structure (depth={current_depth}):\n{directory_path}/\n" + "\n".join(entries)
-            
-            token_count = count_tokens(result)
-            
-            if token_count <= MAX_TOKENS:
-                if current_depth < max_depth:
-                    result += f"\n\n[Note: Requested depth {max_depth} exceeded token limit. Showing depth {current_depth} instead ({token_count} tokens).]"
-                return result
-            
-            if current_depth == 0:
-                result += f"\n\n[Warning: Result exceeds token limit ({token_count} tokens > {MAX_TOKENS} tokens). Consider using a more specific directory_path.]"
-                return result
-            
-            current_depth -= 1
-        
-        entries = tree(directory_path, "", 0, 0)
-        result = f"Directory structure (depth=0):\n{directory_path}/\n" + "\n".join(entries)
-        return result
 
 class FileOperationsUtil:
     """Utility class for file operations with search and content retrieval."""
