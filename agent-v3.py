@@ -1125,10 +1125,10 @@ class EnhancedNetwork:
         match = re.search(pattern, json_string)
         if not match:
             return "Error: {} can not match pattern {}".format(json_string, pattern)
-            result_dict = {}
-            for idx, key in enumerate(arguments):
-                result_dict[key] = match.group(idx + 1).strip().strip('"').replace("\\n", "\n")
-            return result_dict
+        result_dict = {}
+        for idx, key in enumerate(arguments):
+            result_dict[key] = match.group(idx + 1).strip().strip('"').replace("\\n", "\n")
+        return result_dict
 
     @classmethod
     def _request_next_action_with_retry(
@@ -1157,9 +1157,9 @@ class EnhancedNetwork:
                 if error_msg:
                     raise Exception(error_msg)
                 break
-            except Exception as e:
-                print(e)
-                error_body = str(e)
+            except Exception as exc:
+                print(exc)
+                error_body = str(exc)
                 is_504_error = "504" in error_body or "HTTP ERROR 504" in error_body or "Gateway Timeout" in error_body
                 if "Agent execution timeout" in error_body:
                     raise RuntimeError(error_body)
@@ -1210,12 +1210,15 @@ class EnhancedNetwork:
         )
 
     @classmethod
-    def parse_next_tool_args(cls, tool_name: str, next_tool_args: str) -> dict | str:
+    def parse_next_tool_args(cls, tool_name: str | List[str], next_tool_args: str) -> dict | List[dict] | str:
         next_tool_args = next_tool_args.replace("```json", "").strip("```")
         try:
-            return Utils.load_json(next_tool_args.strip())
+            parsed = Utils.load_json(next_tool_args.strip())
+            return parsed
         except JSONDecodeError:
             try:
+                if isinstance(tool_name, list):
+                    tool_name = tool_name[0] if tool_name else ""
                 return cls.parse_malformed_json(
                     EnhancedToolManager.get_tool_args_for_tool(tool_name, required=True),
                     next_tool_args,
@@ -1312,13 +1315,13 @@ class EnhancedNetwork:
                 call = cls._extract_tool_call_from_block(block)
                 if call:
                     tool_calls.append(call)
-            if not tool_calls:
-                return next_thought, None, None, "Multi-tool format detected but no valid tool calls extracted"
-            tool_names = [c["tool_name"] for c in tool_calls]
-            tool_args_list = [c["tool_args"] for c in tool_calls]
-            if len(tool_names) == 1:
-                return next_thought, tool_names[0], tool_args_list[0], error_msg
-            return next_thought, tool_names, tool_args_list, error_msg
+            if tool_calls:
+                tool_names = [c["tool_name"] for c in tool_calls]
+                tool_args_list = [c["tool_args"] for c in tool_calls]
+                if len(tool_names) == 1:
+                    return next_thought, tool_names[0], tool_args_list[0], error_msg
+                return next_thought, tool_names, tool_args_list, error_msg
+            # If multi-tool format detected but extraction failed, fall through to single-tool format
 
         if "next_tool_name:" in text_resp and "next_tool_args:" in text_resp:
             name_idx = text_resp.find("next_tool_name:")
@@ -2550,21 +2553,92 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
         self.finish_called_count += 1
         return "finish"
 
-def fix_task_solve_workflow(
-    problem_statement: str,
-    *,
-    enhancement: str,
-    n_max_steps=MAX_FIX_TASK_STEPS,
-    initial_checkpoint=None,
-    should_review: bool = True,
-    models=None,
-) -> tuple[str, List[str], List[str]]:
-    cot = EnhancedCOT(
-        latest_observations_to_keep=LATEST_OBSERVATIONS_TO_KEEP,
-        summarize_batch_size=SUMMARIZE_BATCH_SIZE,
-    )
-    tool_manager = FixTaskEnhancedToolManager(
-        available_tools=[
+class WorkflowBuilder:
+    """Builder pattern for constructing agent workflows"""
+    def __init__(self):
+        self.cot = None
+        self.tool_manager = None
+        self.system_prompt = None
+        self.instance_prompt = None
+        self.models = None
+        self.n_max_steps = MAX_FIX_TASK_STEPS
+        self.log_prefix = "AGENT"
+        self.finish_tool_name = "finish"
+        self.reject_threshold = 50000
+        self.save_threshold = 4000
+        self.timeout = None
+    
+    def with_cot(self, latest_observations: int = LATEST_OBSERVATIONS_TO_KEEP, batch_size: int = SUMMARIZE_BATCH_SIZE):
+        self.cot = EnhancedCOT(
+            latest_observations_to_keep=latest_observations,
+            summarize_batch_size=batch_size,
+        )
+        return self
+    
+    def with_tool_manager(self, tool_manager: EnhancedToolManager):
+        self.tool_manager = tool_manager
+        return self
+    
+    def with_system_prompt(self, prompt: str):
+        self.system_prompt = prompt
+        return self
+    
+    def with_instance_prompt(self, prompt: str):
+        self.instance_prompt = prompt
+        return self
+    
+    def with_models(self, models: List[ModelConfig]):
+        self.models = models
+        return self
+    
+    def with_max_steps(self, steps: int):
+        self.n_max_steps = steps
+        return self
+    
+    def with_log_prefix(self, prefix: str):
+        self.log_prefix = prefix
+        return self
+    
+    def with_finish_tool(self, tool_name: str):
+        self.finish_tool_name = tool_name
+        return self
+    
+    def with_thresholds(self, reject: int = 50000, save: int = 4000):
+        self.reject_threshold = reject
+        self.save_threshold = save
+        return self
+    
+    def with_timeout(self, timeout: int):
+        self.timeout = timeout
+        return self
+    
+    def build(self) -> WorkflowOrchestrator:
+        if not all([self.cot, self.tool_manager, self.system_prompt, self.instance_prompt, self.models]):
+            raise ValueError("Missing required components for workflow")
+        return WorkflowOrchestrator(
+            cot=self.cot,
+            tool_manager=self.tool_manager,
+            system_prompt=self.system_prompt,
+            instance_prompt=self.instance_prompt,
+            models=self.models,
+            log_prefix=self.log_prefix,
+            finish_tool_name=self.finish_tool_name,
+            reject_threshold=self.reject_threshold,
+            save_threshold=self.save_threshold,
+            timeout=self.timeout,
+        )
+
+
+class ToolManagerFactory:
+    """Factory for creating tool managers"""
+    @staticmethod
+    def create_fix_task_manager(
+        problem_statement: str,
+        initial_checkpoint=None,
+        should_review: bool = True,
+        available_tools: Optional[List[str]] = None,
+    ) -> FixTaskEnhancedToolManager:
+        default_tools = [
             "think",
             "sequential_thinking",
             "run_bash_command",
@@ -2579,31 +2653,86 @@ def fix_task_solve_workflow(
             "create_new_file",
             "run_code",
             "finish",
-        ],
-        initial_checkpoint=initial_checkpoint,
+        ]
+        return FixTaskEnhancedToolManager(
+            available_tools=available_tools or default_tools,
+            initial_checkpoint=initial_checkpoint,
+            problem_statement=problem_statement,
+            should_review=should_review,
+        )
+    
+    @staticmethod
+    def create_create_task_manager(
+        problem_statement: str,
+        initial_checkpoint=None,
+        should_review: bool = True,
+    ) -> FixTaskEnhancedToolManager:
+        tools = [
+            "think",
+            "sequential_thinking",
+            "list_directory_structure",
+            "get_file_content",
+            "get_function_body",
+            "search_in_all_files_content",
+            "search_in_file",
+            "apply_code_edit",
+            "modify_test_case",
+            "create_new_file",
+            "run_code",
+            "run_bash_command",
+            "run_shell_cmd",
+            "finish",
+        ]
+        return FixTaskEnhancedToolManager(
+            available_tools=tools,
+            initial_checkpoint=initial_checkpoint,
+            problem_statement=problem_statement,
+            should_review=should_review,
+        )
+
+
+def fix_task_solve_workflow(
+    problem_statement: str,
+    *,
+    enhancement: str,
+    n_max_steps=MAX_FIX_TASK_STEPS,
+    initial_checkpoint=None,
+    should_review: bool = True,
+    models=None,
+) -> tuple[str, List[str], List[str]]:
+    tool_manager = ToolManagerFactory.create_fix_task_manager(
         problem_statement=problem_statement,
+        initial_checkpoint=initial_checkpoint,
         should_review=should_review,
     )
+    
     system_prompt = FIX_TASK_SYSTEM_PROMPT.format(
         tools_docs=tool_manager.get_tool_docs(),
         problem_statement=problem_statement,
         format_prompt=FORMAT_PROMPT_FIX,
     )
+    
     enhanced_problem = problem_statement
     if enhancement:
         enhanced_problem = problem_statement + "\n\n---\n\n# Enhanced Problem Analysis\n\n" + enhancement
     instance_prompt = FIX_TASK_INSTANCE_PROMPT_TEMPLATE.format(problem_statement=enhanced_problem)
+    
     logger.info("Starting main agent execution... Enhancement: {}".format(enhancement))
     logger.info("Available tools: {}".format(tool_manager.available_tools))
-    execute_agent_workflow(
-        cot,
-        tool_manager,
-        system_prompt,
-        instance_prompt,
-        n_max_steps,
-        models if models else [KIMI_MODEL, QWEN_MODEL],
-        log_prefix="FIX_MAIN_AGENT",
+    
+    orchestrator = (
+        WorkflowBuilder()
+        .with_cot(LATEST_OBSERVATIONS_TO_KEEP, SUMMARIZE_BATCH_SIZE)
+        .with_tool_manager(tool_manager)
+        .with_system_prompt(system_prompt)
+        .with_instance_prompt(instance_prompt)
+        .with_models(models if models else [KIMI_MODEL, QWEN_MODEL])
+        .with_max_steps(n_max_steps)
+        .with_log_prefix("FIX_MAIN_AGENT")
+        .build()
     )
+    
+    return orchestrator.run(n_max_steps)
 
 def extract_and_write_files(initial_solution: str, base_dir: str = ".") -> list:
     def extract_file_names_using_llm(initial_solution: str) -> list:
@@ -2628,10 +2757,11 @@ def extract_and_write_files(initial_solution: str, base_dir: str = ".") -> list:
                     model=selected_model,
                 )
                 return json.loads(result.replace("```json", "").replace("```", "").strip())
-            except Exception as e:
+            except Exception as exc:
                 retry += 1
                 other_models = [model for model in AGENT_MODELS if model != selected_model]
-                selected_model = other_models[random.randint(0, len(other_models) - 1)]
+                if other_models:
+                    selected_model = other_models[random.randint(0, len(other_models) - 1)]
                 time.sleep(1)
         return []
 
@@ -2716,7 +2846,8 @@ def extract_core_concepts_for_search(problem_statement: str) -> dict:
             retry += 1
             if retry > 2:
                 other_models = [model for model in AGENT_MODELS if model != selected_model]
-                selected_model = other_models[random.randint(0, len(other_models) - 1)]
+                if other_models:
+                    selected_model = other_models[random.randint(0, len(other_models) - 1)]
             time.sleep(1)
     return {"search_terms": [], "domain": "", "common_edge_cases": []}
 
@@ -2790,7 +2921,7 @@ def generate_initial_solution(problem_statement: str, initial_structure: str, te
         },
         {
             "role": "user",
-            "content": f"Problem Statement:\n{problem_statement}\n\nInitial structure:\n{initial_structure}\nGenerate the complete and correct implementation in files.\n\nSTRICT REQUIREMENT: - You **MUST** output the **file name** along with file content.\nexample:\n```python\na.py\ncontents of a.py\n\nb.py\ncontents of b.py\n```",
+            "content": "Problem Statement:\n{}\n\nInitial structure:\n{}\nGenerate the complete and correct implementation in files.\n\nSTRICT REQUIREMENT: - You **MUST** output the **file name** along with file content.\nexample:\n```python\na.py\ncontents of a.py\n\nb.py\ncontents of b.py\n```".format(problem_statement, initial_structure),
         },
     ]
     selected_model = QWEN_MODEL
@@ -2806,7 +2937,7 @@ def generate_initial_solution(problem_statement: str, initial_structure: str, te
                 {"role": "system", "content": INFINITE_LOOP_CHECK_PROMPT},
                 {
                     "role": "user",
-                    "content": f"Generated Code:\n{code_response}\n\nAnalyze this code for potential infinite loops and provide a corrected version if any issues are found. Return ONLY the final code.",
+                    "content": "Generated Code:\n{}\n\nAnalyze this code for potential infinite loops and provide a corrected version if any issues are found. Return ONLY the final code.".format(code_response),
                 },
             ]
             result2 = EnhancedNetwork.make_request(loop_check_messages, model=selected_model)
@@ -2859,7 +2990,7 @@ def generate_single_testset(
         {"role": "system", "content": GENERATE_TESTCASES_PROMPT},
         {
             "role": "user",
-            "content": f"Problem Statement:\n{problem_statement}\n\nFiles To Test: {files_to_test}\n\nInitial structure:\n{initial_structure}\n\nGenerate the complete and correct testcases.\n\nSTRICT REQUIREMENT: You **MUST** output the **file name** along with file content.\nexample:\n```python\ntest_a.py\ncontents of test_a.py\n\ntest_b.py\ncontents of test_b.py\n```\n```javascript\ntest_a.js\ncontents of test_a.js\n\ntest_b.js\ncontents of test_b.js\n```",
+            "content": "Problem Statement:\n{}\n\nFiles To Test: {}\n\nInitial structure:\n{}\n\nGenerate the complete and correct testcases.\n\nSTRICT REQUIREMENT: You **MUST** output the **file name** along with file content.\nexample:\n```python\ntest_a.py\ncontents of test_a.py\n\ntest_b.py\ncontents of test_b.py\n```\n```javascript\ntest_a.js\ncontents of test_a.js\n\ntest_b.js\ncontents of test_b.js\n```".format(problem_statement, files_to_test, initial_structure),
         },
     ]
     selected_model = QWEN_MODEL
@@ -2877,16 +3008,16 @@ def generate_single_testset(
                 test_generation_messages.append(
                     {
                         "role": "user",
-                        "content": f"Include file name in the response. example:\n```python\ntest_a.py\n{{content}}\n\ntest_b.py\n{{content}}\n```\n```javascript\ntest_a.js\n{{content}}\n\ntest_b.js\n{{content}}\n```",
+                        "content": "Include file name in the response. example:\n```python\ntest_a.py\n{{content}}\n\ntest_b.py\n{{content}}\n```\n```javascript\ntest_a.js\n{{content}}\n\ntest_b.js\n{{content}}\n```",
                     }
                 )
                 continue
             return testcases
-        except Exception as e:
+        except Exception as exc:
             retry += 1
-            print(f"Exception in generate_single_testset: {e}")
+            print("Exception in generate_single_testset: {}".format(exc))
             other_models = [model for model in AGENT_MODELS if model != selected_model]
-            if retry > 4:
+            if retry > 4 and other_models:
                 selected_model = other_models[random.randint(0, len(other_models) - 1)]
             time.sleep(2)
     return ""
@@ -2905,12 +3036,14 @@ def check_problem_type(problem_statement):  # type: ignore
 
 def get_files_to_modify(problem_statement: str) -> tuple[str, list[str]]:
     """Get initial structure from current directory"""
-    tool_manager = FixTaskEnhancedToolManager(
+    tool_manager = ToolManagerFactory.create_fix_task_manager(
+        problem_statement=problem_statement,
         available_tools=[
             "get_file_content",
             "list_directory_structure",
             "finish_find_files_to_fix",
-        ]
+        ],
+        should_review=False,
     )
     FIND_FILES_TO_MODIFY = textwrap.dedent(
         """
@@ -3042,7 +3175,7 @@ def get_misunderstanding_point(problem_statement: str, code_skeleton: str) -> st
                 {"role": "system", "content": MISUNDERSTANDING_ANALYSIS_PROMPT},
                 {
                     "role": "user",
-                    "content": f"Problem Statement:\n{problem_statement}\n\nCode Skeleton:\n{code_skeleton}\n\nIdentify the potential misunderstanding points that could lead to implementation failures.",
+                    "content": "Problem Statement:\n{}\n\nCode Skeleton:\n{}\n\nIdentify the potential misunderstanding points that could lead to implementation failures.".format(problem_statement, code_skeleton),
                 },
             ]
             misunderstanding_analysis, _ = EnhancedNetwork.make_request(messages, model=selected_model, temperature=0.0)
@@ -3053,7 +3186,8 @@ def get_misunderstanding_point(problem_statement: str, code_skeleton: str) -> st
             if retry < 10:
                 # Try different model on retry
                 other_models = [model for model in [GLM_MODEL_4_6, QWEN_MODEL] if model != selected_model]
-                selected_model = other_models[random.randint(0, len(other_models) - 1)]
+                if other_models:
+                    selected_model = other_models[random.randint(0, len(other_models) - 1)]
             time.sleep(random.uniform(2, 4))
 
     return ""
@@ -3085,50 +3219,37 @@ def create_task_solve_workflow(
     should_review: bool = True,
 ):
     global _current_tool_manager
-    cot = EnhancedCOT(
-        latest_observations_to_keep=30,
-        summarize_batch_size=SUMMARIZE_BATCH_SIZE,
-    )
-    tool_manager = FixTaskEnhancedToolManager(
-        available_tools=[
-            "think",
-            "sequential_thinking",
-            "list_directory_structure",
-            "get_file_content",
-            "get_function_body",
-            "search_in_all_files_content",
-            "search_in_file",
-            "apply_code_edit",
-            "modify_test_case",
-            "create_new_file",
-            "run_code",
-            "run_bash_command",
-            "run_shell_cmd",
-            "finish",
-        ],
-        initial_checkpoint=initial_checkpoint,
+    tool_manager = ToolManagerFactory.create_create_task_manager(
         problem_statement=problem_statement,
+        initial_checkpoint=initial_checkpoint,
         should_review=should_review,
     )
     _current_tool_manager = tool_manager
+    
     system_prompt = CREATE_TASK_SYSTEM_PROMPT.format(
         tools_docs=tool_manager.get_tool_docs(),
         problem_statement=problem_statement,
         format_prompt=FORMAT_PROMPT_CREATE,
     )
+    
     enhanced_problem = problem_statement
     if enhancement:
         enhanced_problem = problem_statement + "\n\n---\n\n# Enhanced Problem Analysis\n\n" + enhancement
     instance_prompt = FIX_TASK_INSTANCE_PROMPT_TEMPLATE.format(problem_statement=enhanced_problem)
-    return execute_agent_workflow(
-        cot,
-        tool_manager,
-        system_prompt,
-        instance_prompt,
-        n_max_steps,
-        [KIMI_MODEL, QWEN_MODEL],
-        log_prefix="CREATE_MAIN_AGENT",
+    
+    orchestrator = (
+        WorkflowBuilder()
+        .with_cot(30, SUMMARIZE_BATCH_SIZE)
+        .with_tool_manager(tool_manager)
+        .with_system_prompt(system_prompt)
+        .with_instance_prompt(instance_prompt)
+        .with_models([KIMI_MODEL, QWEN_MODEL])
+        .with_max_steps(n_max_steps)
+        .with_log_prefix("CREATE_MAIN_AGENT")
+        .build()
     )
+    
+    return orchestrator.run(n_max_steps)
 
 def clean_code_response(response: str) -> str:
     response = response.strip()
@@ -3154,7 +3275,7 @@ def get_problem_type(problem_statement: str, enhancement: str) -> str:
                 {"role": "system", "content": PROBLEM_TYPE_CHECK_PROMPT},
                 {
                     "role": "user",
-                    "content": f"{problem_statement}\n# Enhanced Problem: \n{enhancement}",
+                    "content": "{}\n# Enhanced Problem: \n{}".format(problem_statement, enhancement),
                 },
             ]
             response, _ = EnhancedNetwork.make_request(messages, model=selected_model)
@@ -3162,12 +3283,13 @@ def get_problem_type(problem_statement: str, enhancement: str) -> str:
                 retry += 1
             else:
                 return response
-        except Exception as e:
-            print(e)
+        except Exception as exc:
+            print(exc)
             retry += 1
             if retry > 4:
                 other_models = [model for model in AGENT_MODELS if model != selected_model]
-                selected_model = other_models[random.randint(0, len(other_models) - 1)]
+                if other_models:
+                    selected_model = other_models[random.randint(0, len(other_models) - 1)]
             time.sleep(2)
     return PROBLEM_TYPE_FIX
 
@@ -3175,8 +3297,8 @@ def process_fix_task(input_dict: Dict[str, Any], enhancement: str):
     problem_text = input_dict.get("problem_statement", "")
     try:
         fix_task_solve_workflow(problem_text, enhancement=enhancement, should_review=True)
-    except Exception as e:
-        logger.error(f"Error in process_fix_task: {e}, {traceback.format_exc()}")
+    except Exception as exc:
+        logger.error("Error in process_fix_task: {}, {}".format(exc, traceback.format_exc()))
 
 def set_env_for_agent(repo: str):
 
@@ -3207,6 +3329,348 @@ def set_env_for_agent(repo: str):
     finally:
         os.chdir(original_cwd)
 
+# ============================================================================
+# Workflow Orchestration Classes
+# ============================================================================
+
+class ModelSelector:
+    """Handles model selection and rotation logic"""
+    def __init__(self, models: List[ModelConfig]):
+        self.models = models
+        self.current_index = 0
+    
+    def get_current(self) -> ModelConfig:
+        if not self.models:
+            raise ValueError("No models available")
+        if self.current_index >= len(self.models):
+            self.current_index = 0
+        return self.models[self.current_index]
+    
+    def rotate_for_repetition(self, repetition_count: int) -> ModelConfig:
+        if repetition_count >= 2:
+            model_idx = (repetition_count - 2) % len(self.models)
+            self.current_index = model_idx
+            return self.models[model_idx]
+        return self.get_current()
+    
+    def get_priority_list(self, preferred: ModelConfig) -> List[ModelConfig]:
+        return [preferred] + [m for m in self.models if m != preferred]
+
+
+class StepExecutor:
+    """Executes a single workflow step"""
+    def __init__(
+        self,
+        tool_manager: EnhancedToolManager,
+        reject_threshold: int = 50000,
+        save_threshold: int = 4000,
+    ):
+        self.tool_manager = tool_manager
+        self.reject_threshold = reject_threshold
+        self.save_threshold = save_threshold
+    
+    def execute_tools(
+        self,
+        tool_names_list: List[str],
+        tool_args_list: List[dict],
+    ) -> tuple[List[str], bool]:
+        all_observations = []
+        all_successful = True
+        
+        for idx, (tool_name, tool_args) in enumerate(zip(tool_names_list, tool_args_list)):
+            try:
+                if '"' in tool_name or "'" in tool_name:
+                    tool_name = tool_name.replace('"', "").replace("'", "")
+                
+                if tool_args and isinstance(tool_args, dict):
+                    observation = self.tool_manager.get_tool(tool_name)(**tool_args)
+                else:
+                    observation = self.tool_manager.get_tool(tool_name)()
+                
+                # Handle special cases
+                if tool_name == "apply_code_edit" and tool_args and "file_path" in tool_args:
+                    file_path = tool_args["file_path"]
+                    if "ok, code edit applied successfully" in str(observation).lower():
+                        if not hasattr(self.tool_manager, '_modified_files'):
+                            self.tool_manager._modified_files = set()
+                        self.tool_manager._modified_files.add(file_path)
+                    elif "syntax error" in str(observation).lower():
+                        if not hasattr(self.tool_manager, '_files_with_syntax_errors'):
+                            self.tool_manager._files_with_syntax_errors = set()
+                        self.tool_manager._files_with_syntax_errors.add(file_path)
+                
+                if tool_name == "think" and isinstance(tool_args, dict) and len(tool_args) > 1:
+                    tool_args_cl = tool_args.copy()
+                    tool_args = {}
+                    tool_args["thought"] = json.dumps(tool_args_cl)
+                
+                # Handle token limits
+                estimated_tokens = Utils.count_tokens(str(observation))
+                if estimated_tokens > self.reject_threshold:
+                    observation = "Error: Tool output from '{}' exceeded token limit ({} tokens > {} tokens limit). The response is too large to process. Please use more specific queries, target smaller file ranges, or break the request into smaller operations.".format(
+                        tool_name, estimated_tokens, self.reject_threshold
+                    )
+                elif estimated_tokens > self.save_threshold:
+                    observation_path = self.tool_manager._save_large_observation(str(observation), tool_name)
+                    observation = "Tool output from `{}` exceeded token limit ({} tokens > {} tokens limit). The full output has been saved to: {}. You can read this file using the get_file_content tool if needed.".format(
+                        tool_name, estimated_tokens, self.save_threshold, observation_path
+                    )
+                
+                all_observations.append(observation)
+            except EnhancedToolManager.Error as exc:
+                error_msg = "Tool {} ({}) error: {}".format(idx + 1, tool_name, exc.message)
+                all_observations.append(error_msg)
+                all_successful = False
+            except Exception as exc:
+                import traceback
+                error_traceback = traceback.format_exc()
+                error_msg = "Tool {} ({}) exception: {}\n{}".format(idx + 1, tool_name, str(exc), error_traceback)
+                all_observations.append(error_msg)
+                all_successful = False
+        
+        return all_observations, all_successful
+    
+    def combine_observations(
+        self,
+        observations: List[str],
+        tool_names: List[str],
+    ) -> str:
+        if len(observations) == 1:
+            return observations[0]
+        else:
+            parts = ["Tool {} ({}):\n{}".format(i + 1, tool_names[i], obs) for i, obs in enumerate(observations)]
+            return "\n\n--- Tool Call Results ---\n" + "\n\n".join(parts)
+
+
+class WorkflowOrchestrator:
+    """Orchestrates the main agent workflow execution"""
+    def __init__(
+        self,
+        cot: EnhancedCOT,
+        tool_manager: EnhancedToolManager,
+        system_prompt: str,
+        instance_prompt: str,
+        models: List[ModelConfig],
+        log_prefix: str = "AGENT",
+        finish_tool_name: str = "finish",
+        reject_threshold: int = 50000,
+        save_threshold: int = 4000,
+        timeout: int = None,
+    ):
+        self.cot = cot
+        self.tool_manager = tool_manager
+        self.system_prompt = system_prompt
+        self.instance_prompt = instance_prompt
+        self.model_selector = ModelSelector(models)
+        self.step_executor = StepExecutor(tool_manager, reject_threshold, save_threshold)
+        self.log_prefix = log_prefix
+        self.finish_tool_name = finish_tool_name
+        self.timeout = timeout if timeout is not None else DEFAULT_TIMEOUT
+        self.start_time = None
+        self.modified_files = set()
+        self.files_with_syntax_errors = set()
+    
+    def _check_timeout_and_cost(self) -> tuple[bool, bool]:
+        """Returns (should_continue, timed_out)"""
+        if self.start_time is None:
+            return True, False
+        elapsed = time.time() - self.start_time
+        cost_usage = EnhancedNetwork.get_cost_usage()
+        used_cost = cost_usage.get('used_cost_usd', 0)
+        max_cost = cost_usage.get('max_cost_usd', 0)
+        
+        logger.info(
+            "[{}] Elapsed time: {}/{} seconds, Usage: {}/ {} USD".format(
+                self.log_prefix, elapsed, self.timeout, used_cost, max_cost
+            )
+        )
+        
+        if used_cost > max_cost:
+            logger.warning("[{}] Usage exceeded limit: {}/ {} USD".format(self.log_prefix, used_cost, max_cost))
+            return False, False
+        
+        if elapsed > self.timeout:
+            global _last_workflow_timed_out
+            _last_workflow_timed_out = True
+            logger.info("[{}] Global timeout reached".format(self.log_prefix))
+            self.cot.add_action(
+                EnhancedCOT.Action(
+                    next_thought="global timeout reached",
+                    next_tool_name="",
+                    next_tool_args={},
+                    observation="",
+                    is_error=True,
+                    inference_error_counter={},
+                    request_data=[],
+                )
+            )
+            return False, True
+        
+        return True, False
+    
+    def _build_messages(self) -> List[Dict[str, Any]]:
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": self.instance_prompt},
+        ]
+        messages.extend(self.cot.to_str())
+        messages.append({"role": "system", "content": STOP_INSTRUCTION})
+        
+        if self.cot.is_thought_repeated():
+            logger.info("[TEMPERATURE] Thought repeated {} times".format(self.cot.repeated_thoughts))
+            last_thought = self.cot.thoughts[-1]
+            prev_response = "next_tool_name:{}\n next_tool_args:{}".format(
+                last_thought.next_tool_name, last_thought.next_tool_args
+            )
+            messages.append({
+                "role": "user",
+                "content": DO_NOT_REPEAT_TOOL_CALLS.format(previous_response=prev_response),
+            })
+        
+        return messages
+    
+    def _get_temperature(self) -> float:
+        if self.cot.is_thought_repeated():
+            if self.cot.repeated_thoughts >= 2:
+                self.model_selector.rotate_for_repetition(self.cot.repeated_thoughts)
+            return 0.5
+        return 0.0
+    
+    def _execute_step(self, step: int) -> tuple[bool, bool]:
+        """Execute one workflow step. Returns (should_continue, is_finished)"""
+        selected_model = self.model_selector.get_current()
+        elapsed_time = time.time() - self.start_time
+        logger.info("=" * 40 + "[{}] Step {}".format(self.log_prefix, step) + "=" * 40)
+        
+        should_continue, timed_out = self._check_timeout_and_cost()
+        if not should_continue:
+            return False, timed_out
+        
+        messages = self._build_messages()
+        temperature = self._get_temperature()
+        
+        try:
+            inference_start_time = time.time()
+            models_to_try = self.model_selector.get_priority_list(selected_model)
+            (
+                next_thought,
+                next_tool_name,
+                next_tool_args,
+                raw_text,
+                total_attempts,
+                error_counter,
+                messages,
+                used_model,
+            ) = EnhancedNetwork.inference(messages, models=models_to_try, temperature=temperature)
+            selected_model = used_model
+            if selected_model in self.model_selector.models:
+                self.model_selector.current_index = self.model_selector.models.index(selected_model)
+            else:
+                self.model_selector.current_index = 0
+            inference_duration = time.time() - inference_start_time
+            
+            model_name = selected_model.name if hasattr(selected_model, 'name') else selected_model
+            logger.info("[{}] Used model: {}, Inference time: {:.2f}s".format(self.log_prefix, model_name, inference_duration))
+            logger.info("[{}] Next thought: {}\n\n".format(self.log_prefix, next_thought))
+            
+            print(raw_text)
+        except Exception as exc:
+            inference_duration = 0
+            logger.error("[{}] Inference error: {}".format(self.log_prefix, exc))
+            is_timeout_error = "Agent execution timeout" in str(exc)
+            if is_timeout_error:
+                global _last_workflow_timed_out
+                _last_workflow_timed_out = True
+                self.cot.add_action(
+                    EnhancedCOT.Action(
+                        next_thought="global timeout reached",
+                        next_tool_name="",
+                        next_tool_args={},
+                        observation="",
+                        is_error=True,
+                        inference_error_counter={},
+                        request_data=[],
+                    )
+                )
+                return False, True
+            # For non-timeout errors, add to COT and continue with error state
+            self.cot.add_action(
+                EnhancedCOT.Action(
+                    next_thought="Inference failed: {}".format(str(exc)),
+                    next_tool_name="",
+                    next_tool_args={},
+                    observation="",
+                    is_error=True,
+                    inference_error_counter={},
+                    request_data=[],
+                )
+            )
+            # Continue to next step instead of crashing
+            return True, False
+        
+        tool_names_list = next_tool_name if isinstance(next_tool_name, list) else [next_tool_name]
+        tool_args_list = next_tool_args if isinstance(next_tool_args, list) else [next_tool_args]
+        
+        logger.info("[{}] About to execute {} tool call(s): {}\n".format(self.log_prefix, len(tool_names_list), tool_names_list))
+        logger.info("[{}] Tool arguments: {}\n\n".format(self.log_prefix, json.dumps(tool_args_list, indent=4)))
+        
+        self.tool_manager._current_step = step
+        self.tool_manager._cot_snapshot_cache = [
+            {
+                "thought": t.next_thought,
+                "tool": t.next_tool_name,
+                "args": str(t.next_tool_args)[:200],
+                "success": not t.is_error,
+            }
+            for t in self.cot.thoughts[-10:]
+        ]
+        
+        all_observations, all_successful = self.step_executor.execute_tools(tool_names_list, tool_args_list)
+        combined_observation = self.step_executor.combine_observations(all_observations, tool_names_list)
+        
+        logger.info("[{}] Combined observation: {}\n\n".format(self.log_prefix, combined_observation))
+        
+        self.cot.add_action(
+            EnhancedCOT.Action(
+                next_thought=next_thought,
+                next_tool_name=next_tool_name,
+                next_tool_args=next_tool_args,
+                observation=combined_observation,
+                is_error=not all_successful,
+                raw_response=raw_text,
+                total_attempts=total_attempts,
+                inference_error_counter=error_counter,
+                request_data=messages,
+            )
+        )
+        
+        if self.finish_tool_name in tool_names_list:
+            if self.finish_tool_name == "finish_find_files_to_fix":
+                for name, obs in zip(tool_names_list, all_observations):
+                    if name == self.finish_tool_name:
+                        return False, False
+            elif self.finish_tool_name == "finish":
+                for name, obs in zip(tool_names_list, all_observations):
+                    if name == self.finish_tool_name:
+                        return False, False
+        
+        return True, False
+    
+    def run(self, n_max_steps: int) -> str:
+        """Execute the workflow"""
+        global _last_workflow_timed_out
+        logger.info("{} Starting agent execution... ".format(self.log_prefix))
+        self.start_time = time.time()
+        _last_workflow_timed_out = False
+        
+        for step in range(n_max_steps):
+            should_continue, is_finished = self._execute_step(step)
+            if not should_continue:
+                break
+        
+        return self.tool_manager.get_final_git_patch()
+
+
 def execute_agent_workflow(
     cot: EnhancedCOT,
     tool_manager: EnhancedToolManager,
@@ -3220,208 +3684,20 @@ def execute_agent_workflow(
     save_observation_to_file_token_threshold: int = 4000,
     timeout: int = None,
 ) -> str:
-    global _last_workflow_timed_out
-    logger.info("{} Starting agent execution... ".format(log_prefix))
-    start_time = time.time()
-    raw_text = ""
-    total_attempts = 0
-    error_counter = {}
-    next_thought = None
-    next_tool_name = None
-    next_tool_args = None
-    modified_files = set()
-    files_with_syntax_errors = set()
-    current_model_index = 0
-    _last_workflow_timed_out = False
-    
-    # Use provided timeout or default from environment
-    if timeout is None:
-        timeout = DEFAULT_TIMEOUT
-
-    for step in range(n_max_steps):
-        selected_model = models[current_model_index]
-        elapsed_time = time.time() - start_time
-        logger.info("=" * 40 + "[{}] Step {}".format(log_prefix, step) + "=" * 40)
-        cost_usage = EnhancedNetwork.get_cost_usage()
-        used_cost = cost_usage.get('used_cost_usd', 0)
-        max_cost = cost_usage.get('max_cost_usd', 0)
-        logger.info(
-            "[{}] Elapsed time: {}/{} seconds, Usage: {}/ {} USD".format(
-                log_prefix, elapsed_time, timeout, used_cost, max_cost
-            )
-        )
-        if used_cost > max_cost:
-            logger.warning("[{}] Usage exceeded limit: {}/ {} USD".format(log_prefix, used_cost, max_cost))
-            break
-        
-        # Check timeout within the loop
-        if time.time() - start_time > timeout:
-            _last_workflow_timed_out = True
-            logger.info("[{}] Global timeout reached".format(log_prefix))
-            cot.add_action(
-                EnhancedCOT.Action(
-                    next_thought="global timeout reached",
-                    next_tool_name="",
-                    next_tool_args={},
-                    observation="",
-                    is_error=True,
-                    inference_error_counter={},
-                    request_data=[],
-                )
-            )
-            break
-
-        messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": instance_prompt},
-        ]
-        messages.extend(cot.to_str())
-        messages.append({"role": "system", "content": STOP_INSTRUCTION})
-
-        if cot.is_thought_repeated():
-            logger.info("[TEMPERATURE] Thought repeated {} times".format(cot.repeated_thoughts))
-            last_thought = cot.thoughts[-1]
-            prev_response = "next_tool_name:{}\n next_tool_args:{}".format(
-                last_thought.next_tool_name, last_thought.next_tool_args
-            )
-            messages.append(
-                {
-                    "role": "user",
-                    "content": DO_NOT_REPEAT_TOOL_CALLS.format(previous_response=prev_response),
-                }
-            )
-            temperature = 0.5
-            if cot.repeated_thoughts >= 2:
-                model_idx = (cot.repeated_thoughts - 2) % len(models)
-                selected_model = models[model_idx]
-        else:
-            temperature = 0.0
-
-        try:
-            inference_start_time = time.time()
-            models_to_try = [selected_model] + [m for m in models if m != selected_model]
-            (
-                next_thought,
-                next_tool_name,
-                next_tool_args,
-                raw_text,
-                total_attempts,
-                error_counter,
-                messages,
-                used_model,
-            ) = EnhancedNetwork.inference(messages, models=models_to_try, temperature=temperature)
-            selected_model = used_model
-            inference_duration = time.time() - inference_start_time
-            print(raw_text)
-        except Exception as exc:
-            inference_duration = 0
-            logger.error("[{}] Inference error: {}".format(log_prefix, exc))
-            is_timeout_error = "Agent execution timeout" in str(exc)
-            if is_timeout_error:
-                _last_workflow_timed_out = True
-                cot.add_action(
-                    EnhancedCOT.Action(
-                        next_thought="global timeout reached",
-                        next_tool_name="",
-                        next_tool_args={},
-                        observation="",
-                        is_error=True,
-                        inference_error_counter={},
-                        request_data=[],
-                    )
-                )
-                return tool_manager.get_final_git_patch()
-
-        tool_names_list = next_tool_name if isinstance(next_tool_name, list) else [next_tool_name]
-        tool_args_list = next_tool_args if isinstance(next_tool_args, list) else [next_tool_args]
-        
-        model_name = selected_model.name if hasattr(selected_model, 'name') else selected_model
-        logger.info("[{}] Used model: {}, Inference time: {:.2f}s".format(log_prefix, model_name, inference_duration))
-        logger.info("[{}] Next thought: {}\n\n".format(log_prefix, next_thought))
-        logger.info("[{}] About to execute {} tool call(s): {}\n".format(log_prefix, len(tool_names_list), tool_names_list))
-        logger.info("[{}] Tool arguments: {}\n\n".format(log_prefix, json.dumps(tool_args_list, indent=4)))
-
-        tool_manager._current_step = step
-        tool_manager._cot_snapshot_cache = [
-            {
-                "thought": t.next_thought,
-                "tool": t.next_tool_name,
-                "args": str(t.next_tool_args)[:200],
-                "success": not t.is_error,
-            }
-            for t in cot.thoughts[-10:]
-        ]
-        all_observations = []
-        all_successful = True
-        for idx, (tool_name, tool_args) in enumerate(zip(tool_names_list, tool_args_list)):
-            try:
-                if '"' in tool_name or "'" in tool_name:
-                    tool_name = tool_name.replace('"', "").replace("'", "")
-                observation = tool_manager.get_tool(tool_name)(**tool_args) if tool_args else tool_manager.get_tool(tool_name)()
-                if tool_name == "apply_code_edit" and tool_args and "file_path" in tool_args:
-                    file_path = tool_args["file_path"]
-                    if "ok, code edit applied successfully" in str(observation).lower():
-                        modified_files.add(file_path)
-                    elif "syntax error" in str(observation).lower():
-                        files_with_syntax_errors.add(file_path)
-                # Special handling for think tool
-                if tool_name == "think" and isinstance(tool_args, dict) and len(tool_args) > 1:
-                    tool_args_cl = tool_args.copy()
-                    tool_args = {}
-                    tool_args["thought"] = json.dumps(tool_args_cl)
-                estimated_tokens = Utils.count_tokens(str(observation))
-                if estimated_tokens > reject_observation_token_threshold:
-                    observation = "Error: Tool output from '{}' exceeded token limit ({} tokens > 50000 tokens limit). The response is too large to process. Please use more specific queries, target smaller file ranges, or break the request into smaller operations.".format(
-                        tool_name, estimated_tokens
-                    )
-                elif estimated_tokens > save_observation_to_file_token_threshold:
-                    observation_path = tool_manager._save_large_observation(str(observation), tool_name)
-                    observation = "Tool output from `{}` exceeded token limit ({} tokens > 4000 tokens limit). The full output has been saved to: {}. You can read this file using the get_file_content tool if needed.".format(
-                        tool_name, estimated_tokens, observation_path
-                    )
-                all_observations.append(observation)
-            except EnhancedToolManager.Error as exc:
-                error_msg = "Tool {} ({}) error: {}".format(idx + 1, tool_name, exc.message)
-                all_observations.append(error_msg)
-                all_successful = False
-            except Exception as exc:
-                import traceback
-
-                error_traceback = traceback.format_exc()
-                error_msg = "Tool {} ({}) exception: {}\n{}".format(idx + 1, tool_name, str(exc), error_traceback)
-                all_observations.append(error_msg)
-                all_successful = False
-
-        if len(all_observations) == 1:
-            combined_observation = all_observations[0]
-        else:
-            combined_observation = "\n\n--- Tool Call Results ---\n" + "\n\n".join(
-                ["Tool {} ({}):\n{}".format(i + 1, tool_names_list[i], obs) for i, obs in enumerate(all_observations)]
-            )
-
-        logger.info("[{}] Combined observation: {}\n\n".format(log_prefix, combined_observation))
-        cot.add_action(
-            EnhancedCOT.Action(
-                next_thought=next_thought,
-                next_tool_name=next_tool_name,  # Keep original format (list or single)
-                next_tool_args=next_tool_args,
-                observation=combined_observation,
-                is_error=not all_successful,
-                raw_response=raw_text,
-                total_attempts=total_attempts,
-                inference_error_counter=error_counter,
-                request_data=messages,
-            )
-        )
-        if finish_tool_name in tool_names_list:
-            if finish_tool_name == "finish_find_files_to_fix":
-                for name, obs in zip(tool_names_list, all_observations):
-                    if name == finish_tool_name:
-                        return obs
-            elif finish_tool_name == "finish":
-                for name, obs in zip(tool_names_list, all_observations):
-                    if name == finish_tool_name:
-                        return
+    """Execute agent workflow using the new orchestrator pattern"""
+    orchestrator = WorkflowOrchestrator(
+        cot=cot,
+        tool_manager=tool_manager,
+        system_prompt=system_prompt,
+        instance_prompt=instance_prompt,
+        models=models,
+        log_prefix=log_prefix,
+        finish_tool_name=finish_tool_name,
+        reject_threshold=reject_observation_token_threshold,
+        save_threshold=save_observation_to_file_token_threshold,
+        timeout=timeout,
+    )
+    return orchestrator.run(n_max_steps)
 
 def enhance_problem_statement(problem_statement: str) -> str:
     ENHANCEMENT_PROMPT = textwrap.dedent(
@@ -3462,11 +3738,12 @@ def enhance_problem_statement(problem_statement: str) -> str:
             ]
             enhanced, _ = EnhancedNetwork.make_request(messages, model=selected_model, temperature=0.0)
             return enhanced
-        except Exception as e:
-            print(e)
+        except Exception as exc:
+            print(exc)
             retry += 1
             other_models = [model for model in AGENT_MODELS if model != selected_model]
-            selected_model = other_models[random.randint(0, len(other_models) - 1)]
+            if other_models:
+                selected_model = other_models[random.randint(0, len(other_models) - 1)]
             time.sleep(2)
     return ""
 
@@ -3539,5 +3816,5 @@ def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
     except Exception:
         pass
     
-    print(f"[AGENT MAIN] Result: {result}")
+    print("[AGENT MAIN] Result: {}".format(result))
     return result if result else ""
