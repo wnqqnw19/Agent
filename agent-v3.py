@@ -900,10 +900,63 @@ class TestManager:
         try:
             result = subprocess.run(run_command, capture_output=True, text=True, check=False, timeout=60)
             if result.returncode != 0:
-                return "Error running code: {}".format(result.stderr)
-            return "{}\n".format(result.stdout)
+                output = "Error running code: {}".format(result.stderr)
+            else:
+                output = "{}\n".format(result.stdout)
+            
+            # Check if output is too large and summarize if needed
+            estimated_tokens = Utils.count_tokens(output)
+            if estimated_tokens > 3000:
+                logger.info("Test output is too large ({} tokens), summarizing...".format(estimated_tokens))
+                return self.summarize_test_results(output)
+            
+            return output
         except Exception as exc:
             return "Error: {}".format(exc)
+    
+    def summarize_test_results(self, output: str) -> str:
+        """
+        Summarizes long test outputs when they exceed token limits.
+        Preserves important information while preventing token overflow.
+        """
+        summary_prompt = textwrap.dedent("""
+        You are a test result analyzer. You will be provided with the raw output of the tests. 
+        Your task is to analyze the test results and provide a concise summary including:
+        - Total number of tests
+        - Total number of passed tests
+        - Total number of failed tests
+          - For each failed test, provide the test name, error message, and the root cause of the failure
+          - Group failures by the same root cause
+        - Total number of errored tests
+          - For each errored test, provide the test name, error message, and the root cause of the error
+          - Group errors by the same root cause
+        **DO NOT INCLUDE xfailed tests and skipped tests in the summary.**
+        **Keep the summary concise but preserve all critical failure information.**
+
+        Here is the test results:
+        {output}
+        """).strip().format(output=output[:50000])  # Limit input to prevent overflow
+        
+        retry = 0
+        selected_model = QWEN_MODEL
+        while retry < 5:
+            try:
+                messages = [{"role": "user", "content": summary_prompt}]
+                summary, _ = EnhancedNetwork.make_request(messages, model=selected_model, temperature=0.0)
+                if summary and len(summary.strip()) > 50:
+                    return "Test output summarized (original was too large):\n\n{}".format(summary)
+            except Exception as exc:
+                logger.warning("Error summarizing test results (attempt {}/5): {}".format(retry + 1, exc))
+                retry += 1
+                if retry < 5:
+                    other_models = [m for m in [KIMI_MODEL, GLM_MODEL_4_6] if m != selected_model]
+                    if other_models:
+                        selected_model = other_models[retry % len(other_models)]
+                    time.sleep(1)
+        
+        # Fallback: return truncated version with note
+        truncated = output[:2000] + "\n\n... [output truncated due to size, {} more characters] ...".format(len(output) - 2000)
+        return "Test output too large to summarize. Truncated version:\n\n{}".format(truncated)
 
 
 class SearchManager:
@@ -2378,7 +2431,6 @@ class FixTaskEnhancedToolManager(EnhancedToolManager):
             return "Error: File '{}' already exists. Set overwrite=True to overwrite.".format(file_path)
 
         try:
-            # If file_path is just a filename (no directories), os.path.dirname returns ""
             parent_dir = os.path.dirname(file_path)
             if parent_dir:
                 os.makedirs(parent_dir, exist_ok=True)
@@ -2694,17 +2746,32 @@ class ToolManagerFactory:
 def fix_task_solve_workflow(
     problem_statement: str,
     *,
-    enhancement: str,
+    timeout: int = None,
+    run_id_1: str = None,
+    enhancement: str = "",
     n_max_steps=MAX_FIX_TASK_STEPS,
     initial_checkpoint=None,
     should_review: bool = True,
     models=None,
 ) -> tuple[str, List[str], List[str]]:
-    tool_manager = ToolManagerFactory.create_fix_task_manager(
-        problem_statement=problem_statement,
+    global RUN_ID, _current_tool_manager
+    if run_id_1:
+        RUN_ID = run_id_1
+    
+    tool_manager = FixTaskEnhancedToolManager(
+        available_tools=[
+            "list_directory_structure",
+            "get_file_content",
+            "search_in_all_files_content",
+            "apply_code_edit",
+            "run_code",
+            "finish",
+        ],
         initial_checkpoint=initial_checkpoint,
+        problem_statement=problem_statement,
         should_review=should_review,
     )
+    _current_tool_manager = tool_manager
     
     system_prompt = FIX_TASK_SYSTEM_PROMPT.format(
         tools_docs=tool_manager.get_tool_docs(),
@@ -2714,11 +2781,17 @@ def fix_task_solve_workflow(
     
     enhanced_problem = problem_statement
     if enhancement:
-        enhanced_problem = problem_statement + "\n\n---\n\n# Enhanced Problem Analysis\n\n" + enhancement
+        enhanced_problem = (
+            problem_statement
+            + "\n\n---\n\n# Enhanced Problem Analysis\n\n"
+            + enhancement
+        )
     instance_prompt = FIX_TASK_INSTANCE_PROMPT_TEMPLATE.format(problem_statement=enhanced_problem)
     
     logger.info("Starting main agent execution... Enhancement: {}".format(enhancement))
     logger.info("Available tools: {}".format(tool_manager.available_tools))
+    
+    workflow_timeout = timeout if timeout is not None else DEFAULT_TIMEOUT
     
     orchestrator = (
         WorkflowBuilder()
@@ -2729,6 +2802,7 @@ def fix_task_solve_workflow(
         .with_models(models if models else [KIMI_MODEL, QWEN_MODEL])
         .with_max_steps(n_max_steps)
         .with_log_prefix("FIX_MAIN_AGENT")
+        .with_timeout(workflow_timeout)
         .build()
     )
     
@@ -3294,13 +3368,40 @@ def get_problem_type(problem_statement: str, enhancement: str) -> str:
     return PROBLEM_TYPE_FIX
 
 def process_fix_task(input_dict: Dict[str, Any], enhancement: str):
-    problem_text = input_dict.get("problem_statement", "")
+    global RUN_ID
+    problem_text = input_dict.get("problem_statement")
+    if not problem_text:
+        raise ValueError("input_dict must contain 'problem_statement'.")
+    
+    timeout = int(os.getenv("AGENT_TIMEOUT", str(DEFAULT_TIMEOUT)))
+    logs = []
+    patch_text = ""
+    repo_path = os.getenv("REPO_PATH", "/sandbox/repo")
+    repod_dir = repo_path.split("/")[-1]
+    if os.path.exists(repod_dir):
+        os.chdir(repod_dir)
+    set_env_for_agent(".")
+    cwd = os.getcwd()
+    
     try:
-        fix_task_solve_workflow(problem_text, enhancement=enhancement, should_review=True)
+        patch_text = fix_task_solve_workflow(
+            problem_text,
+            timeout=timeout - 60,
+            run_id_1=RUN_ID,
+            enhancement=enhancement,
+            should_review=True
+        )
+        os.system("git reset --hard")
     except Exception as exc:
-        logger.error("Error in process_fix_task: {}, {}".format(exc, traceback.format_exc()))
+        error_info = "Error: {}, {}".format(exc, traceback.format_exc())
+        logs.append(error_info)
+        logger.error(error_info)
+    finally:
+        os.chdir(cwd)
+    
+    return patch_text
 
-def set_env_for_agent(repo: str):
+def set_env_for_agent(repo: str = "."):
 
     repo_dir = os.path.abspath(repo)
     sys.path.insert(0, repo_dir)
@@ -3469,6 +3570,119 @@ class WorkflowOrchestrator:
         self.start_time = None
         self.modified_files = set()
         self.files_with_syntax_errors = set()
+        self.last_reflection_step = 0
+    
+    def _check_progress_and_reflect(self, step: int, interval: int = 15) -> Optional[str]:
+        """
+        Provides meta-cognitive checkpoints every N steps to help detect when stuck and prompt reflection.
+        
+        Returns:
+            Reflection prompt string if it's time for a checkpoint, None otherwise
+        """
+        if step <= 0 or step - self.last_reflection_step < interval:
+            return None
+        
+        # Analyze recent steps
+        recent_steps = self.cot.thoughts[self.last_reflection_step:] if self.last_reflection_step > 0 else self.cot.thoughts
+        
+        if not recent_steps or len(recent_steps) < 3:
+            return None
+        
+        # Count tool types used
+        tool_usage = {}
+        error_count = 0
+        test_status = "UNKNOWN"
+        
+        for thought in recent_steps:
+            if isinstance(thought.next_tool_name, list):
+                for tool in thought.next_tool_name:
+                    tool_usage[tool] = tool_usage.get(tool, 0) + 1
+            else:
+                tool_name = thought.next_tool_name if thought.next_tool_name else "none"
+                tool_usage[tool_name] = tool_usage.get(tool_name, 0) + 1
+            
+            if thought.is_error:
+                error_count += 1
+            
+            # Check for test results in observations
+            if thought.observation and isinstance(thought.observation, str):
+                obs_lower = thought.observation.lower()
+                if "passed" in obs_lower or "test passed" in obs_lower:
+                    test_status = "PASSED"
+                elif "failed" in obs_lower or "test failed" in obs_lower or "error" in obs_lower:
+                    if test_status != "PASSED":
+                        test_status = "FAILED"
+        
+        # Check if we're stuck in a pattern
+        pattern_warning = ""
+        if len(tool_usage) == 1 and list(tool_usage.values())[0] > interval * 0.7:
+            pattern_warning = "\n⚠️  WARNING: You've only used '{}' tool in the last {} steps. This may indicate stuck behavior.".format(
+                list(tool_usage.keys())[0], interval
+            )
+        elif len(tool_usage) == 2 and sum(tool_usage.values()) > interval * 0.8:
+            tools_list = list(tool_usage.keys())
+            pattern_warning = "\n⚠️  WARNING: You've mostly alternated between '{}' and '{}'. This may indicate circular behavior.".format(
+                tools_list[0], tools_list[1]
+            )
+        
+        # Check test progress
+        test_progress_note = ""
+        if test_status == "FAILED":
+            test_progress_note = "\n⚠️  IMPORTANT: Tests are still failing. You have not made measurable progress on test success."
+        elif test_status == "PASSED":
+            test_progress_note = "\n✓  PROGRESS: Tests passed recently. Good work!"
+        
+        # Build reflection prompt
+        tool_summary = ", ".join(["{} ({})".format(k, v) for k, v in sorted(tool_usage.items(), key=lambda x: x[1], reverse=True)])
+        
+        reflection_prompt = textwrap.dedent("""
+        ╔════════════════════════════════════════════════════════════════════════════╗
+        ║                    🧠 META-COGNITIVE CHECKPOINT (Step {})                    ║
+        ╚════════════════════════════════════════════════════════════════════════════╝
+
+        You have now completed {} steps since the last reflection (steps {} to {}).
+
+        📊 ACTIVITY SUMMARY:
+        • Tools used: {}
+        • Errors encountered: {}/{} steps{}{}
+
+        🔍 MANDATORY REFLECTION - Answer these questions in your next_thought:
+
+        1. PROGRESS CHECK:
+           → Am I measurably closer to solving this problem than {} steps ago?
+           → What concrete evidence do I have of progress? (e.g., "tests now pass", "found root cause", "reproduced bug")
+           → If NO clear progress: what assumption was WRONG?
+
+        2. STRATEGY EVALUATION:
+           → Is my current approach working, or am I stuck in a loop?
+           → Have I been doing the same type of actions repeatedly without new insights?
+           → Should I try a completely different strategy?
+
+        3. NEXT DECISION:
+           → What is the ONE most important thing to do next?
+           → Why is this more important than other options?
+           → What will I learn from this action that I don't already know?
+
+        ⚡ CRITICAL: If you are NOT making progress, you MUST change your approach.
+        Consider: reading different files, using different tools, testing different hypotheses,
+        or revisiting your understanding of the problem.
+
+        Your next next_thought should briefly address these reflection points before taking action.
+        """).format(
+            step,
+            interval,
+            self.last_reflection_step,
+            step,
+            tool_summary,
+            error_count,
+            len(recent_steps),
+            pattern_warning,
+            test_progress_note,
+            interval
+        )
+        
+        self.last_reflection_step = step
+        return reflection_prompt.strip()
     
     def _check_timeout_and_cost(self) -> tuple[bool, bool]:
         """Returns (should_continue, timed_out)"""
@@ -3546,7 +3760,20 @@ class WorkflowOrchestrator:
         if not should_continue:
             return False, timed_out
         
+        # Check for progress reflection checkpoint
+        reflection_prompt = self._check_progress_and_reflect(step, interval=15)
+        if reflection_prompt:
+            logger.info("[{}] Progress reflection checkpoint at step {}".format(self.log_prefix, step))
+        
         messages = self._build_messages()
+        
+        # Add reflection prompt to messages if checkpoint triggered
+        if reflection_prompt:
+            messages.append({
+                "role": "system",
+                "content": reflection_prompt
+            })
+        
         temperature = self._get_temperature()
         
         try:
@@ -3770,15 +3997,15 @@ def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
         try:
             problem_type, enhancement = check_problem_type(input_dict.get("problem_statement"))
             if problem_type == PROBLEM_TYPE_FIX:
-                process_fix_task(input_dict, enhancement)
+                result = process_fix_task(input_dict, enhancement)
             else:
-                process_create_task(input_dict, enhancement)
+                result = process_create_task(input_dict, enhancement)
         except Exception as exc:
             exception_occurred = exc
             logger.error("Error in agent_main: {}".format(exc))
             try:
                 time.sleep(1)
-                process_fix_task(input_dict, enhancement)
+                result = process_fix_task(input_dict, enhancement)
             except Exception as exc2:
                 exception_occurred = exc2
         finally:
@@ -3792,7 +4019,6 @@ def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
     if timed_out:
         logger.warning("Task execution timed out after {} seconds, killing thread".format(timeout))
     
-    # Try to get final patch from tool manager if result is None
     if _current_tool_manager is not None:
         try:
             if result is None:
@@ -3804,7 +4030,6 @@ def agent_main(input_dict: Dict[str, Any], repo_dir: str = "repo"):
         finally:
             _current_tool_manager = None
     
-    # Fallback to class method if still no result
     if result is None:
         try:
             result = FixTaskEnhancedToolManager.get_final_git_patch()
